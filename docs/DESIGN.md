@@ -774,7 +774,7 @@ Output:
 
 | Command | Does | Creates ORT sessions |
 |---|---|---|
-| `run` | Engine → enroll (only refs that are not fresh) → scan + prune + index (incremental) → `load_face_matrix` → match → export → reports → summary | yes |
+| `run` | (Fully cached: no engine, ADR-020.) Otherwise: engine → enroll (only refs that are not fresh) → scan + prune + index (incremental) → `load_face_matrix` → match → export → reports → summary | yes, unless fully cached |
 | `enroll` | Enroll the refs that are not fresh, then print the quality table and the pairwise matrix. Exits 1 if there are 0 usable refs. | yes (always; it is the explicit validation command) |
 | `scan` | Scan + prune + index inputs only | yes |
 | `match` | Scan (stat only) → `load_face_matrix` → match → export → reports. Fails if refs changed (§6.5). | **never** |
@@ -1336,18 +1336,25 @@ def main() -> None:
     app()
 ```
 
-Order of work in `run`:
+Order of work in `run` (revised by ADR-020):
 1. `load_settings`
 2. `setup_logging`
-3. `FaceEngine.from_settings` + `warmup`
-4. `FaceIndex(settings.cache_path, engine.model_fingerprint)`
-5. `set_meta(provider_tag:…)`
-6. `get_gallery(allow_enroll=True)`
-7. `scan_images(inputs)`
-8. `prune_missing`
-9. `index_records`. If interrupted, exit 130.
-10. `match_and_export`
-11. Print the summary.
+3. `resolve_fingerprint(settings)` (no sessions)
+4. Scan refs and inputs.
+5. **Fast path.** If a cache exists and every ref (`load_refs`) and every input (`split_fresh`) is
+   fresh under that fingerprint:
+   - skip engine creation;
+   - `prune_missing` + `match_and_export`;
+   - print the summary.
+6. **Otherwise:**
+   1. `FaceEngine.from_settings` + `warmup`
+   2. `FaceIndex(settings.cache_path, engine.model_fingerprint)`
+   3. `set_meta(provider_tag:…)`
+   4. `get_gallery(allow_enroll=True)`
+   5. `prune_missing`
+   6. `index_records`. If interrupted, exit 130.
+   7. `match_and_export`
+   8. Print the summary.
 
 Error handling: each command body catches `ConfigError`, `EngineError`, `EnrollmentError`,
 `RefsChangedError`, `CacheError`, `PipelineError` and fatal `OSError`, then exits 1 with a one-line

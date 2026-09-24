@@ -302,3 +302,84 @@ vs CPU drift. `match` and `evaluate` stay consistent.
 The same review also decided the export safety rules in DESIGN §6.3.1 and a `match` that never
 creates the cache or downloads models (§6.5). These refine ADR-006 and ADR-008 and change no
 product behavior.
+
+## ADR-019: Threaded pipeline is the default (workers = 8)
+
+**Context.** Phase 6a (`benchmarks/RESULTS.md`, experiments 1, 2, 5, 6). With the sequential
+baseline, decode took 82% of wall time on the synthetic set, and CPU utilization was 1.4 cores.
+
+**Decision.** The threaded pipeline (DESIGN §2.2–2.6) is the default, with
+`workers = min(8, cpu_count − 2)`, which is 8 on the M5. `workers = 0` remains the sequential mode
+for tests and debugging. The other settings keep their defaults:
+- `batch_size = 32`: the sweep measured 8 / 16 / 64 at 3–13% slower.
+- CoreML for both models: CPU is 3.8× slower for the detector (37.5 vs 9.9 ms) and 16× slower for
+  the recognizer (22.8 vs 1.45 ms per face).
+
+Measured, median of 3 runs with a 45 s cool-down:
+
+| | sequential | threaded (8) | speed-up |
+|---|---|---|---|
+| synth (300 images, mixed JPEG/PNG/HEIC, 1–48 MP) | 10.59 img/s | 44.00 img/s | **4.2×** |
+| real inputs (328 JPEGs) | 27.38 img/s | 37.87 img/s | **1.38×** |
+
+Worker sweep on synth (4 / 6 / 8 / 10): 34.85 / 40.79 / **41.01** / 37.65 img/s.
+
+**Consequences.**
+- The inference thread is now 98–99% busy, so decode is no longer the bottleneck. Further gains
+  need a faster detector or recognizer (see ADR-021, `det_size`).
+- Match results are identical to sequential mode (0 diffs at 4 decimals).
+- Peak current RSS stays flat with input count (see PLAN R5).
+- No change to `config.py` defaults was needed.
+
+## ADR-020: A fully cached `run` skips engine creation
+
+**Context.** `run` used to create the engine first (1.5 s creation plus 3.8 s CoreML warm-up), even
+when every ref was enrolled and every input was fresh. Phase 6a experiment 10 measured a fully
+cached `run` at 5.8 s.
+
+**Decision.**
+1. `run` first resolves the fingerprint without sessions (`resolve_fingerprint`), exactly as
+   `match` does (ADR-014).
+2. If every ref and every input is fresh under that fingerprint, it goes straight to
+   `match_and_export` without creating an engine.
+3. Otherwise it creates the engine and continues as before, using `engine.model_fingerprint`.
+
+The result is 5.8 s → **0.23 s**, and `report.csv` stays byte-identical.
+
+**Consequences.**
+- **Trade-off:** the shortcut trusts the provider tag cached in `meta`. If the effective provider
+  would change (for example, CoreML becomes unavailable), a fully cached `run` still reports from
+  the old-provider cache. It is only corrected when something needs indexing: then the engine is
+  created, its effective fingerprint differs, and everything is rescanned under the new provider.
+  This matches the `match` semantics of ADR-008 and ADR-014.
+- **Mitigation:** `doctor` shows the effective providers and the fingerprint. `cache clear` forces
+  re-indexing.
+- DESIGN §9.9 "Order of work in `run`" is updated accordingly.
+
+## ADR-021: Rejected optimizations (Phase 6a)
+
+**Context.** BUILD_PROMPT 6a keeps an experiment only if it improves throughput by ≥ 3% without
+regressing the other dataset by > 3%, and keeps match results identical at 4 decimals. The numbers
+come from `benchmarks/RESULTS.md` (median of 3 runs).
+
+**Decision.** The following were measured and not adopted:
+
+| # | Experiment | Measurement | Why rejected |
+|---|---|---|---|
+| 3 | JPEG decode with `cv2.IMREAD_REDUCED_COLOR_{2,4,8}` instead of PIL `draft` | Sequential JPEG decode −9%. End to end: inputs 37.48 vs 37.38 (+0.3%), synth +1.4%. | Below 3%. Decode is off the critical path, because inference is 99% busy. It would also need a `PIPELINE_VERSION` bump. |
+| 3b | PyTurboJPEG | Not installable with uv alone: it needs the system `libturbojpeg` (Homebrew). Pillow already bundles libjpeg-turbo. | Skipped: an external dependency outside uv. |
+| 4 | HEIC `pillow_heif` `DECODE_THREADS` 1/2/4/8 | 37 HEICs: 12.66 / 12.51 / 12.55 / 12.44 s | At most 1.7%. The synth HEICs are single-tile. |
+| 5 | Recognizer batch size 8/16/64 vs 32 | inputs 32.44 / 33.28 / 34.37 vs 37.38 img/s | 3–13% slower. Each shape also costs a CoreML compile (ADR-013). |
+| 6 | CPU EP for the detector and/or recognizer | detector 37.5 vs 9.9 ms; recognizer 22.8 vs 1.45 ms per face | CPU is 3.8× / 16× slower. |
+| 7 | `intra_op_num_threads` 2/4 vs default | Within the ±8% repeat drift | No effect: CoreML runs off the ORT CPU pool. |
+| 9 | float16 embedding storage / SQLite batch size | Writes are < 0.3% of wall. float16 changes `round(score, 4)` for **7%** of faces (max \|Δ\| 4.9e-5). | It violates the identical-at-4-decimals rule, and writes are not a bottleneck. |
+| 11 | Full-batch-only embed (carry the remainder; batch fill 67% → 99%) | inputs +5.6%, synth **−6.4%** (reproduced) | The other dataset regressed by more than 3%. |
+
+**Deferred (not rejected):** `det_size` 480 instead of 640 (experiment 8).
+- Speed: +11% on inputs, +4% on synth.
+- Accuracy: 2.3% fewer faces detected on inputs (1617 → 1580), and 311 of 328 results differ.
+- This is an accuracy change. It needs quality-loop sign-off on a labelled eval set, and `eval/` is
+  empty. Adopting it later requires an ADR; it changes the fingerprint through `det_size`.
+
+**Consequences.** The shipped pipeline is the baseline plus ADR-019 and ADR-020. The remaining
+throughput levers (`det_size`, a faster recognizer) are quality decisions, tracked in PLAN R16.

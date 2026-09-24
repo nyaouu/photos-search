@@ -473,3 +473,74 @@ def test_run_then_match_byte_identical_fake(
     assert (cli_project.outputs / "report.csv").read_bytes() == csv1
     assert (cli_project.outputs / "report.json").read_bytes() == json1
     assert cli_project.engines[-1].detect_calls == detect_calls  # match never ran the engine
+
+
+# --- fully cached `run` skips the engine (perf experiment #10) ---------------------------------
+
+
+def test_fully_cached_run_skips_engine(
+    cli_project: CliProject, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import photos_search.cli as cli_mod
+
+    _owner_ref(cli_project)
+    _input(cli_project, "a.png")
+    _input(cli_project, "sub/b.png", [(OTHER_A, FACE)])
+    result = _run()
+    assert result.exit_code == 0, _out(result)
+    csv1 = (cli_project.outputs / "report.csv").read_bytes()
+    json1 = (cli_project.outputs / "report.json").read_bytes()
+
+    constructed: list[int] = []
+
+    def no_engine(settings: object) -> FakeEngine:
+        constructed.append(1)
+        raise AssertionError("the engine must not be constructed for a fully cached run")
+
+    monkeypatch.setattr(cli_mod, "_make_engine", no_engine)
+    result = _run()
+    assert result.exit_code == 0, _out(result)
+    assert constructed == []
+    assert (cli_project.outputs / "report.csv").read_bytes() == csv1
+    assert (cli_project.outputs / "report.json").read_bytes() == json1
+
+    # A new input needs indexing: now the engine IS constructed.
+    engine = FakeEngine.with_colors()
+
+    def make_engine(settings: object) -> FakeEngine:
+        constructed.append(1)
+        return engine
+
+    monkeypatch.setattr(cli_mod, "_make_engine", make_engine)
+    _input(cli_project, "c.png")
+    result = _run()
+    assert result.exit_code == 0, _out(result)
+    assert constructed == [1]
+    assert engine.detect_calls == 1  # only the new file
+    rows = {r["path"]: r["status"] for r in _csv_rows(cli_project.outputs)}
+    assert rows == {"a.png": "match", "c.png": "match", "sub/b.png": "no_match"}
+
+
+def test_changed_ref_run_constructs_engine(
+    cli_project: CliProject, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import photos_search.cli as cli_mod
+
+    _owner_ref(cli_project)
+    _input(cli_project, "a.png")
+    assert _run().exit_code == 0
+    save_image(  # a new ref file: not enrolled yet
+        draw_faces((320, 240), [(OWNER, (30, 30, 210, 210))]), cli_project.root / "refs" / "b.png"
+    )
+    made: list[int] = []
+    engine = FakeEngine.with_colors()
+
+    def make_engine(settings: object) -> FakeEngine:
+        made.append(1)
+        return engine
+
+    monkeypatch.setattr(cli_mod, "_make_engine", make_engine)
+    result = _run()
+    assert result.exit_code == 0, _out(result)
+    assert made == [1]
+    assert engine.detect_calls == 1  # just the new ref; the input stays cached

@@ -123,6 +123,8 @@ class FakeEngine:
     raise_on_detect_call: int | None = None
     """1-based detect call number that raises ``exc_factory()``."""
     exc_factory: Callable[[], BaseException] = KeyboardInterrupt
+    on_detect: Callable[[int], None] | None = None
+    """Called with the 1-based detect call number before detecting (test synchronisation)."""
     tol: int = 40
     min_pixels: int = 16
     batch_size: int = 32
@@ -163,6 +165,8 @@ class FakeEngine:
 
     def detect(self, img: UInt8Array) -> list[Detection]:
         self.detect_calls += 1
+        if self.on_detect is not None:
+            self.on_detect(self.detect_calls)
         if self.raise_on_detect_call is not None and self.detect_calls == self.raise_on_detect_call:
             raise self.exc_factory()
         assert img.ndim == 3 and img.shape[2] == 3 and img.dtype == np.uint8
