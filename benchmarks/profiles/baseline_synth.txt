@@ -1,0 +1,72 @@
+# cProfile of one cold index_records run on synth-profile
+# provider=auto workers=8 batch=32 max_side=1920 det_size=640
+
+## top 25 by cumulative time
+         562772 function calls (562099 primitive calls) in 26.847 seconds
+
+   Ordered by: cumulative time
+   List reduced from 510 to 25 due to restriction <25>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+      300    0.000    0.000   21.925    0.073 pipeline.py:209(_safe_decode)
+      300    0.002    0.000   21.925    0.073 imageio.py:196(decode_image)
+      300    0.005    0.000   21.922    0.073 imageio.py:144(_decode)
+      111    0.000    0.000   11.984    0.108 as_plugin.py:56(load)
+       37    0.000    0.000   11.906    0.322 heif.py:68(data)
+       74   11.906    0.161   11.906    0.161 heif.py:118(load)
+      939    0.018    0.000    6.986    0.007 ImageFile.py:291(load)
+    16244    6.757    0.000    6.757    0.000 {method 'decode' of 'ImagingDecoder' objects}
+      315    4.639    0.015    4.869    0.015 onnxruntime_inference_collection.py:372(run)
+      300    0.002    0.000    4.084    0.014 scrfd.py:745(detect)
+      300    0.003    0.000    4.078    0.014 scrfd.py:809(_detect_candidates)
+      300    0.029    0.000    4.072    0.014 scrfd.py:671(forward)
+      565    1.988    0.004    1.988    0.004 {resize}
+       15    0.000    0.000    0.894    0.060 arcface_onnx.py:87(get_feat)
+      300    0.000    0.000    0.442    0.001 imageio.py:121(_to_rgb_array)
+     2909    0.002    0.000    0.442    0.000 {built-in method numpy.asarray}
+      300    0.005    0.000    0.440    0.001 Image.py:804(__array_interface__)
+      300    0.012    0.000    0.434    0.001 Image.py:842(tobytes)
+    39900    0.406    0.000    0.406    0.000 {method 'read' of '_io.BufferedReader' objects}
+    87152    0.307    0.000    0.307    0.000 {method 'encode' of 'ImagingEncoder' objects}
+      300    0.001    0.000    0.255    0.001 ImageOps.py:690(exif_transpose)
+      300    0.002    0.000    0.233    0.001 Image.py:3585(open)
+      272    0.000    0.000    0.196    0.001 Image.py:1356(copy)
+      272    0.194    0.001    0.194    0.001 {method 'copy' of 'ImagingCore' objects}
+     9108    0.001    0.000    0.142    0.000 JpegImagePlugin.py:411(load_read)
+
+
+
+## top 25 by internal (tottime) time
+         562772 function calls (562099 primitive calls) in 26.847 seconds
+
+   Ordered by: internal time
+   List reduced from 510 to 25 due to restriction <25>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+       74   11.906    0.161   11.906    0.161 heif.py:118(load)
+    16244    6.757    0.000    6.757    0.000 {method 'decode' of 'ImagingDecoder' objects}
+      315    4.639    0.015    4.869    0.015 onnxruntime_inference_collection.py:372(run)
+      565    1.988    0.004    1.988    0.004 {resize}
+    39900    0.406    0.000    0.406    0.000 {method 'read' of '_io.BufferedReader' objects}
+    87152    0.307    0.000    0.307    0.000 {method 'encode' of 'ImagingEncoder' objects}
+      272    0.194    0.001    0.194    0.001 {method 'copy' of 'ImagingCore' objects}
+      300    0.108    0.000    0.108    0.000 {method 'join' of 'bytes' objects}
+      300    0.064    0.000    0.064    0.000 {blobFromImage}
+      300    0.057    0.000    0.057    0.000 {cvtColor}
+       28    0.055    0.002    0.055    0.002 {method 'transpose' of 'ImagingCore' objects}
+      300    0.053    0.000    0.053    0.000 {built-in method PIL._imaging.new}
+     1800    0.030    0.000    0.031    0.000 shape_base.py:378(stack)
+      300    0.029    0.000    4.072    0.014 scrfd.py:671(forward)
+      900    0.025    0.000    0.048    0.000 scrfd.py:496(distance2kps)
+      939    0.018    0.000    6.986    0.007 ImageFile.py:291(load)
+      300    0.014    0.000    0.014    0.000 {built-in method _io.open}
+      369    0.014    0.000    0.014    0.000 {warpAffine}
+      300    0.012    0.000    0.434    0.001 Image.py:842(tobytes)
+      900    0.009    0.000    0.018    0.000 scrfd.py:473(distance2bbox)
+      369    0.007    0.000    0.027    0.000 _geometric.py:176(_umeyama)
+   104090    0.006    0.000    0.006    0.000 {method 'append' of 'list' objects}
+      309    0.006    0.000    0.006    0.000 {built-in method posix.stat}
+     1407    0.005    0.000    0.005    0.000 {built-in method numpy.zeros}
+      300    0.005    0.000    0.440    0.001 Image.py:804(__array_interface__)
+
+
