@@ -1,17 +1,21 @@
 """Indexing pipeline: decode -> detect -> align -> embed (batched across images) -> write.
 
-Phase 3 implements the sequential mode (DESIGN §2.4). The threaded model (§2.2) is a measured
-Phase 6 experiment; the constants below are already part of the frozen API.
+``workers == 0`` runs the stages sequentially (DESIGN §2.4). ``workers > 0`` runs the threaded
+model (§2.2): a feeder thread owning a decode ``ThreadPoolExecutor(workers)``, one inference
+thread (the only engine caller), and one cache-writer thread (the only SQLite writer), connected
+by bounded queues. No thread blocks without a timeout (ADR-016).
 """
 
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 from photos_search.imageio import decode_image
 from photos_search.types import (
@@ -226,7 +230,8 @@ def index_records(
 ) -> PipelineStats:
     """Index the records that are not fresh in the cache.
 
-    1. ``split_fresh``, then process todo sequentially (§2.4).
+    1. ``split_fresh``, then process todo sequentially (``workers == 0``, §2.4) or with the
+       threaded model (§2.2).
     2. ``progress(n_cached)`` is called once up front, then with each completed batch size.
     3. Catches KeyboardInterrupt: sets stop, commits complete images, and returns
        ``PipelineStats(interrupted=True)``.
@@ -235,16 +240,27 @@ def index_records(
     Tests may monkeypatch ``photos_search.pipeline.decode_image``.
     """
     t_start = time.perf_counter()
-    if workers > 0:
-        # TODO(phase 6): threaded model from DESIGN §2.2 (feeder + decode pool + inference thread
-        # + cache-writer thread). It is a measured experiment; until then run sequentially.
-        logger.debug("workers=%d requested; running sequentially (threaded mode: Phase 6)", workers)
-
     fresh, todo = index.split_fresh(records)
     if progress is not None and fresh:
         progress(len(fresh))
 
     stop = stop_event if stop_event is not None else threading.Event()
+    if workers > 0 and todo:
+        run = _ThreadedRun(
+            todo, engine, index, max_side=max_side, workers=workers, batch_size=batch_size,
+            progress=progress, stop=stop,
+        )  # fmt: skip
+        run.run()
+        return PipelineStats(
+            n_total=len(records),
+            n_cached=len(fresh),
+            n_processed=run.counts["processed"],
+            n_errors=run.counts["errors"],
+            n_faces=run.counts["faces"],
+            elapsed_s=time.perf_counter() - t_start,
+            stage_s=run.stage,
+            interrupted=stop.is_set(),
+        )
     stage: dict[str, float] = dict.fromkeys(STAGES, 0.0)
     batcher = EmbedBatcher(engine)
     pending_out: list[ImageFaces] = []
@@ -272,21 +288,8 @@ def index_records(
             t = time.perf_counter()
             result = _safe_decode(record, max_side)
             stage["decode"] += time.perf_counter() - t
-            if isinstance(result, DecodeFailure):
-                logger.warning("%s: %s", record.rel_path, result.error)
-                batcher.add_failure(result)
-            else:
-                try:
-                    dets, crops, t_det, t_align = _detect_align_timed(engine, result)
-                except Exception as exc:
-                    msg = f"detect failed: {_err(exc)}"
-                    logger.warning("%s: %s", record.rel_path, msg)
-                    batcher.add_failure(DecodeFailure(record, msg))
-                else:
-                    stage["detect"] += t_det
-                    stage["align"] += t_align
-                    batcher.add(result, dets, crops)
-                del result
+            _process_decoded(engine, batcher, result, stage)
+            del result
             if batcher.n_crops >= batch_size:
                 take_flush()
             if len(pending_out) >= WRITE_BATCH_IMAGES:
@@ -326,3 +329,258 @@ def index_records(
         stage_s=stage,
         interrupted=stop.is_set(),
     )
+
+
+def _process_decoded(
+    engine: EngineProtocol, batcher: EmbedBatcher, result: DecodeResult, stage: dict[str, float]
+) -> None:
+    """Detect + align one decode result into ``batcher`` (inference thread; per-file errors)."""
+    record = result.record
+    if isinstance(result, DecodeFailure):
+        logger.warning("%s: %s", record.rel_path, result.error)
+        batcher.add_failure(result)
+        return
+    try:
+        dets, crops, t_det, t_align = _detect_align_timed(engine, result)
+    except Exception as exc:
+        msg = f"detect failed: {_err(exc)}"
+        logger.warning("%s: %s", record.rel_path, msg)
+        batcher.add_failure(DecodeFailure(record, msg))
+    else:
+        stage["detect"] += t_det
+        stage["align"] += t_align
+        batcher.add(result, dets, crops)
+
+
+class _ThreadedRun:
+    """One threaded ``index_records`` run (DESIGN §2.2, ADR-016).
+
+    Threads: feeder (owns the decode pool) -> ``decoded_q`` -> inference -> ``write_q`` -> writer.
+    ``inflight`` bounds decoded-but-not-consumed images to ``2 * workers``. End of stream is
+    signalled with Events set in ``finally`` blocks; every blocking call polls ``stop``.
+    A ``KeyboardInterrupt`` raised inside a worker thread (e.g. by an engine) is treated like
+    Ctrl+C in sequential mode: it sets ``stop`` and is not an error.
+    """
+
+    def __init__(
+        self,
+        todo: Sequence[ImageRecord],
+        engine: EngineProtocol,
+        index: IndexProtocol,
+        *,
+        max_side: int,
+        workers: int,
+        batch_size: int,
+        progress: Callable[[int], None] | None,
+        stop: threading.Event,
+    ) -> None:
+        self.todo = todo
+        self.engine = engine
+        self.index = index
+        self.max_side = max_side
+        self.workers = workers
+        self.batch_size = batch_size
+        self.progress = progress
+        self.stop = stop
+        self.inflight = threading.Semaphore(2 * workers)
+        self.decoded_q: queue.Queue[DecodeResult] = queue.Queue(maxsize=2 * workers)
+        self.write_q: queue.Queue[ImageFaces] = queue.Queue(maxsize=4 * batch_size)
+        self.decode_done = threading.Event()
+        self.infer_done = threading.Event()
+        self.errors: list[BaseException] = []
+        self.lock = threading.Lock()
+        self.stage: dict[str, float] = dict.fromkeys(STAGES, 0.0)
+        self.counts = {"processed": 0, "errors": 0, "faces": 0}
+        self._flushed = 0  # images completed by the inference thread (progress source)
+        self._reported = 0
+
+    # -- shared helpers ----------------------------------------------------------------------
+
+    def _fail(self, exc: BaseException) -> None:
+        if not isinstance(exc, KeyboardInterrupt):
+            with self.lock:
+                self.errors.append(exc)
+        self.stop.set()
+
+    def _put(self, q: queue.Queue[Any], item: Any) -> bool:
+        """Polling put; False (item dropped) when ``stop`` is set first."""
+        while not self.stop.is_set():
+            try:
+                q.put(item, timeout=POLL_S)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    # -- threads -----------------------------------------------------------------------------
+
+    def _decode_job(self, record: ImageRecord) -> None:
+        handed = False
+        try:
+            if self.stop.is_set():
+                return
+            t = time.perf_counter()
+            result = _safe_decode(record, self.max_side)
+            dt = time.perf_counter() - t
+            with self.lock:
+                self.stage["decode"] += dt
+            handed = self._put(self.decoded_q, result)
+        except BaseException as exc:  # defensive: _safe_decode never raises
+            self._fail(exc)
+        finally:
+            if not handed:
+                self.inflight.release()
+
+    def _feeder(self) -> None:
+        pool = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="decode")
+        try:
+            for record in self.todo:
+                acquired = False
+                while not self.stop.is_set():
+                    if self.inflight.acquire(timeout=POLL_S):
+                        acquired = True
+                        break
+                if not acquired:
+                    break
+                if self.stop.is_set():
+                    self.inflight.release()
+                    break
+                pool.submit(self._decode_job, record)
+        except BaseException as exc:
+            self._fail(exc)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=self.stop.is_set())
+            self.decode_done.set()
+
+    def _emit(self, batcher: EmbedBatcher) -> None:
+        done = batcher.flush()
+        with self.lock:
+            self._flushed += len(done)
+        for item in done:
+            if not self._put(self.write_q, item):
+                return  # stop: the rest stay todo
+
+    def _inference(self) -> None:
+        batcher = EmbedBatcher(self.engine)
+        stage: dict[str, float] = {"detect": 0.0, "align": 0.0}
+        try:
+            while not self.stop.is_set():
+                pending = batcher.n_images > 0
+                try:
+                    item = self.decoded_q.get(timeout=IDLE_FLUSH_S if pending else POLL_S)
+                except queue.Empty:
+                    if pending:
+                        self._emit(batcher)  # idle flush (or final flush below)
+                    if self.decode_done.is_set() and self.decoded_q.empty():
+                        if batcher.n_images:
+                            self._emit(batcher)
+                        break
+                    continue
+                self.inflight.release()
+                _process_decoded(self.engine, batcher, item, stage)
+                del item
+                if batcher.n_crops >= self.batch_size:
+                    self._emit(batcher)
+        except BaseException as exc:
+            self._fail(exc)
+        finally:
+            if self.stop.is_set():
+                dropped = batcher.discard()
+                if dropped:
+                    logger.info("discarded %d partially processed images (they stay todo)", dropped)
+                while True:  # drain so blocked decode jobs can finish
+                    try:
+                        self.decoded_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    self.inflight.release()
+            with self.lock:
+                self.stage["detect"] += stage["detect"]
+                self.stage["align"] += stage["align"]
+                self.stage["embed"] += batcher.embed_s
+            self.infer_done.set()
+
+    def _commit(self, batch: list[ImageFaces]) -> None:
+        if not batch:
+            return
+        t = time.perf_counter()
+        self.index.put_many(batch)
+        dt = time.perf_counter() - t
+        with self.lock:
+            self.stage["write"] += dt
+            self.counts["processed"] += len(batch)
+            self.counts["errors"] += sum(1 for it in batch if it.error is not None)
+            self.counts["faces"] += sum(len(it.faces) for it in batch)
+        batch.clear()
+
+    def _writer(self) -> None:
+        batch: list[ImageFaces] = []
+        first_t = 0.0
+        try:
+            while True:
+                try:
+                    item = self.write_q.get(timeout=POLL_S)
+                except queue.Empty:
+                    pass
+                else:
+                    if not batch:
+                        first_t = time.perf_counter()
+                    batch.append(item)
+                if self.stop.is_set():
+                    while True:  # complete images: safe to commit
+                        try:
+                            batch.append(self.write_q.get_nowait())
+                        except queue.Empty:
+                            break
+                    self._commit(batch)
+                    return
+                if len(batch) >= WRITE_BATCH_IMAGES or (
+                    batch and time.perf_counter() - first_t >= WRITE_MAX_DELAY_S
+                ):
+                    self._commit(batch)
+                if self.infer_done.is_set() and self.write_q.empty():
+                    self._commit(batch)
+                    return
+        except BaseException as exc:  # put_many rolled back; those images stay todo
+            self._fail(exc)
+
+    # -- main thread -------------------------------------------------------------------------
+
+    def _report_progress(self) -> None:
+        if self.progress is None:
+            return
+        with self.lock:
+            delta = self._flushed - self._reported
+            self._reported = self._flushed
+        if delta:
+            self.progress(delta)
+
+    def run(self) -> None:
+        threads = [
+            threading.Thread(target=self._feeder, name="feeder", daemon=True),
+            threading.Thread(target=self._inference, name="inference", daemon=True),
+            threading.Thread(target=self._writer, name="cache-writer", daemon=True),
+        ]
+        failure: BaseException | None = None
+        for t in threads:
+            t.start()
+        try:
+            while alive := [t for t in threads if t.is_alive()]:
+                alive[0].join(POLL_S)  # one poll per iteration: progress every <= POLL_S
+                self._report_progress()
+            self._report_progress()
+        except KeyboardInterrupt:
+            self.stop.set()
+        except Exception as exc:  # e.g. from the progress callback
+            failure = exc
+            self.stop.set()
+        if self.stop.is_set():
+            deadline = time.perf_counter() + JOIN_TIMEOUT_S
+            for t in threads:
+                t.join(max(0.0, deadline - time.perf_counter()))  # a 2nd Ctrl+C propagates
+            if any(t.is_alive() for t in threads):
+                logger.warning("pipeline threads did not stop within %.0f s", JOIN_TIMEOUT_S)
+        if failure is None and self.errors:
+            failure = self.errors[0]
+        if failure is not None:
+            raise PipelineError(f"pipeline failed: {_err(failure)}") from failure

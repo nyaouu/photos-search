@@ -113,3 +113,25 @@ Xcode CLT present. uv 0.12.13, Python 3.12 (pinned).
     matches and raises non-match scores more than match scores.
 - Decision: keep 0.45/0.35, min_face_px 40, flip off (no ADR needed: defaults unchanged).
   Open item for the owner: a labelled eval set.
+
+## Phase 6a: Performance loop (done)
+
+11 experiments; 2 kept; 9 reverted or reported only (details and numbers in
+`benchmarks/RESULTS.md`).
+- **Kept #1: threaded pipeline** (DESIGN §2.2–2.6: 8 decode threads, 1 inference thread, 1
+  writer). synth 10.6 → 44.0 img/s (4.2×); inputs 27.4 → 37.9 img/s (1.38×). The inference
+  thread is 98–99% busy; the detector is 79% busy on synth and 52% on inputs (the rest is embed,
+  which runs on the same thread).
+- **Kept #10:** a fully cached `run` skips engine creation: 5.8 s → 0.23 s.
+- Reverted with numbers: cv2 reduced decode (+1%), HEIC threads (≤ 2%), batch 8/16/64 (−3 to
+  −13%), CPU EP (3.8–16× slower), intra-op threads (noise), float16 (changes 7% of 4-decimal
+  scores), full-batch-only embed (−6% synth). PyTurboJPEG skipped (needs a system libturbojpeg).
+  det_size 480 is +4–11% but finds 2.3% fewer faces: not adopted without a labelled eval set.
+- Targets: 10k cached match 155 ms (< 2 s ✔); peak RSS 1481 MB at 300 images vs 1487 MB at 900
+  (bounded ✔); detector ≥ 80% busy is borderline on synth and not met on inputs (the inference
+  thread is saturated, and embed takes about 45% of it); zero test regressions ✔.
+- Orchestrator verification: gates green (308 passed); a cold threaded run on real data gives a
+  report.csv byte-identical to the sequential baseline; cached `run` 0.22 s and `match` 0.21 s
+  wall.
+- Open: the threaded path is only partly tested (the suite pins workers=0), so a test follow-up
+  is needed; ADRs for the threaded default and for #10.

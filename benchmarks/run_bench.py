@@ -40,7 +40,9 @@ import pstats
 import resource
 import shutil
 import statistics
+import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -58,9 +60,11 @@ from photos_search.imageio import decode_image, scan_images
 from photos_search.index import FaceIndex
 from photos_search.matcher import match_images
 from photos_search.pipeline import STAGES, index_records
-from photos_search.types import Face, Gallery, ImageFaces, ImageRecord, RefFace
+from photos_search.types import Face, Gallery, ImageFaces, ImageRecord, ImageResult, RefFace
 
 PROJECT = Path(__file__).resolve().parent.parent
+REFERENCE_DIR = PROJECT / ".cache" / "bench-reference"
+"""Saved match signatures (personal-derived for inputs/): under .cache/, never committed."""
 THRESHOLD = 0.45
 REVIEW_THRESHOLD = 0.35
 MIN_FACE_PX = 40
@@ -112,7 +116,7 @@ def _timed(fn: Callable[[], Any]) -> tuple[Any, float]:
 
 def _match_once(
     index: FaceIndex, gallery: Gallery, records: list[ImageRecord], outputs: Path, export: bool
-) -> dict[str, float]:
+) -> tuple[list[ImageResult], dict[str, float]]:
     t0 = time.perf_counter()
     fm = index.load_face_matrix(records)
     t1 = time.perf_counter()
@@ -140,7 +144,64 @@ def _match_once(
     if export:
         export_results(results, outputs, mode="copy")
         out["export_s"] = time.perf_counter() - t3
-    return out
+    return results, out
+
+
+def _signature(results: list[ImageResult]) -> list[list[Any]]:
+    """Per-image (rel_path, status, round(best_score, 4), n_faces) for the regression check."""
+    return [
+        [r.rel_path, str(r.status), None if r.best_score is None else round(r.best_score, 4),
+         r.n_faces]
+        for r in results
+    ]  # fmt: skip
+
+
+def _compare(sig: list[list[Any]], ref: list[list[Any]]) -> dict[str, Any]:
+    """Counts only (never names): how many images differ from the saved reference."""
+    ref_by = {row[0]: row for row in ref}
+    diffs = 0
+    max_d = 0.0
+    for row in sig:
+        other = ref_by.get(row[0])
+        if other is None or row[1:] != other[1:]:
+            diffs += 1
+        if other is not None and row[2] is not None and other[2] is not None:
+            max_d = max(max_d, abs(row[2] - other[2]))
+    diffs += len(set(ref_by) - {row[0] for row in sig})
+    return {"results_match": diffs == 0, "n_result_diffs": diffs, "max_score_diff": max_d}
+
+
+class RssSampler:
+    """Samples the CURRENT resident set size (``ps -o rss=``) every ``interval`` seconds."""
+
+    def __init__(self, interval: float = 0.2) -> None:
+        self.interval = interval
+        self.peak_mb = 0.0
+        self.samples = 0
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, daemon=True, name="rss-sampler")
+
+    @staticmethod
+    def current_mb() -> float:
+        out = subprocess.run(
+            ["ps", "-o", "rss=", "-p", str(os.getpid())], capture_output=True, text=True
+        ).stdout.strip()
+        return int(out) / 1024 if out else 0.0
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self.peak_mb = max(self.peak_mb, self.current_mb())
+            self.samples += 1
+            self._stop.wait(self.interval)
+
+    def __enter__(self) -> RssSampler:
+        self._t.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._t.join()
+        self.peak_mb = max(self.peak_mb, self.current_mb())
 
 
 def one_run(
@@ -166,13 +227,15 @@ def one_run(
                 batch_size=args.batch_size,
             )
 
+        rss_before = RssSampler.current_mb()
         cpu0 = _cpu_s()
-        if args.profile is not None and k == 0:
-            prof = cProfile.Profile()
-            stats, _ = _timed(lambda: prof.runcall(cold))
-            _write_profile(prof, Path(args.profile), args)
-        else:
-            stats, _ = _timed(cold)
+        with RssSampler() as rss:
+            if args.profile is not None and k == 0:
+                prof = cProfile.Profile()
+                stats, _ = _timed(lambda: prof.runcall(cold))
+                _write_profile(prof, Path(args.profile), args)
+            else:
+                stats, _ = _timed(cold)
         cpu = _cpu_s() - cpu0
         if stats.interrupted:
             raise KeyboardInterrupt
@@ -189,11 +252,21 @@ def one_run(
             )
         )
         assert cached.n_processed == 0, "cached re-run re-indexed images"
-        m = _match_once(index, gallery, records, run_dir / "outputs", args.export)
+        results, m = _match_once(index, gallery, records, run_dir / "outputs", args.export)
+    check: dict[str, Any] = {}
+    ref_path = REFERENCE_DIR / f"{args.label}.json"
+    if args.save_reference and k == 0:
+        REFERENCE_DIR.mkdir(parents=True, exist_ok=True)
+        ref_path.write_text(json.dumps(_signature(results)))
+    elif ref_path.is_file():
+        check = _compare(_signature(results), json.loads(ref_path.read_text()))
 
     stage = {s: stats.stage_s.get(s, 0.0) for s in STAGES}
     busy = sum(stage.values())
     return {
+        **check,
+        "rss_before_mb": rss_before,
+        "rss_peak_current_mb": rss.peak_mb,
         "n_images": stats.n_total,
         "n_processed": stats.n_processed,
         "n_errors": stats.n_errors,
@@ -267,7 +340,7 @@ def synthetic_10k(
             lambda: [index.put_many(items[i : i + 64]) for i in range(0, n_images, 64)]
         )
         samples = [
-            _match_once(index, gallery, records, d / f"outputs-{k}", export=False)
+            _match_once(index, gallery, records, d / f"outputs-{k}", export=False)[1]
             for k in range(runs)
         ]
     n_faces = sum(len(it.faces) for it in items)
@@ -279,7 +352,11 @@ def synthetic_10k(
 def _median_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
     med: dict[str, Any] = {}
     for key, val in runs[0].items():
-        if isinstance(val, dict):
+        if key == "results_match":
+            med[key] = all(r[key] for r in runs)
+        elif key in ("n_result_diffs", "max_score_diff", "rss_peak_current_mb"):
+            med[key] = max(r[key] for r in runs)
+        elif isinstance(val, dict):
             med[key] = {s: statistics.median(r[key][s] for r in runs) for s in val}
         else:
             med[key] = statistics.median(r[key] for r in runs)
@@ -320,6 +397,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--export", action="store_true", help="also time copy export (temp dir)")
     ap.add_argument("--profile", default=None, help="cProfile the first cold run to this file")
     ap.add_argument("--skip-10k", action="store_true", help="skip the synthetic 10k match")
+    ap.add_argument(
+        "--cooldown",
+        type=float,
+        default=0.0,
+        help="idle seconds before each cold run (the M5 throttles under sustained load)",
+    )
+    ap.add_argument("--limit", type=int, default=None, help="only the first N images")
+    ap.add_argument(
+        "--save-reference", action="store_true", help="save match results as the reference"
+    )
     ap.add_argument("--jsonl", type=Path, default=None, help="append the JSON line here")
     args = ap.parse_args(argv)
     args.label = args.label or args.dataset.name
@@ -327,6 +414,8 @@ def main(argv: list[str] | None = None) -> int:
     _quiet_logging()
     dataset = args.dataset.resolve()
     records = scan_images(dataset)
+    if args.limit is not None:
+        records = records[: args.limit]
     if not records:
         raise SystemExit("no images found")
     work = PROJECT / ".cache" / f"bench-{os.getpid()}"
@@ -347,11 +436,16 @@ def main(argv: list[str] | None = None) -> int:
 
         runs = []
         for k in range(args.runs):
+            if args.cooldown > 0:
+                time.sleep(args.cooldown)
             r = one_run(records, engine, gallery, work, args, k)
             runs.append(r)
             print(
                 f"run {k + 1}/{args.runs}: {r['images_per_s']:.2f} img/s, "
-                f"wall {r['cold_wall_s']:.2f} s, det busy {r['detector_busy_pct']:.0f}%",
+                f"wall {r['cold_wall_s']:.2f} s, det busy {r['detector_busy_pct']:.0f}%, "
+                f"RSS {r['rss_before_mb']:.0f}->{r['rss_peak_current_mb']:.0f} MB, "
+                f"results_match={r.get('results_match', 'n/a')} "
+                f"(diffs {r.get('n_result_diffs', 'n/a')})",
                 file=sys.stderr,
             )
             shutil.rmtree(work / f"run-{k}", ignore_errors=True)

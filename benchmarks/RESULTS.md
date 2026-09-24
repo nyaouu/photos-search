@@ -1,7 +1,7 @@
 # photos-search benchmark results
 
 Phase 6a performance loop. This file holds the baseline, the profile findings, the ranked
-experiment hypotheses and (later) the experiment log.
+experiment hypotheses, the experiment log, and the final numbers.
 
 ## Environment
 
@@ -10,8 +10,8 @@ experiment hypotheses and (later) the experiment log.
 | Machine | Apple M5, 10 cores, 16 GB, macOS 26.6.2 |
 | Python / libs | Python 3.12 (uv), onnxruntime 1.30.0, Pillow 12.3.0, pillow-heif 1.8.0, numpy 2.5.3, opencv 5.0.0 |
 | Providers | `det=coreml;rec=coreml` (`--provider auto`) |
-| Settings | defaults: `max_side=1920`, `det_size=640`, `batch_size=32`, `workers=8` (passed, but the pipeline is still **sequential**; the threaded model in DESIGN §2.2 is not built yet) |
-| Commit | `9e78080` on `feat/face-search` |
+| Settings | defaults: `max_side=1920`, `det_size=640`, `batch_size=32`, `workers=8` |
+| Commits | baseline: `9e78080` (sequential pipeline); experiments: on top of `ec6020f` |
 
 ## How to reproduce
 
@@ -21,7 +21,25 @@ uv run python benchmarks/run_bench.py benchmarks/data/synth --runs 3 --label syn
 uv run python benchmarks/run_bench.py inputs --runs 3 --label inputs --skip-10k
 uv run python benchmarks/run_bench.py benchmarks/data/synth --runs 1 --skip-10k \
     --profile benchmarks/profiles/baseline_synth.txt
+# Phase 6a A/B protocol: 45 s idle before each run (the M5 throttles under sustained load)
+benchmarks/sweep.sh 45 3 inputs inputs "--workers 4" "--workers 8"
 ```
+
+Flags added in Phase 6a:
+- `--cooldown S`: idle seconds before each run.
+- `--limit N`: only the first N images.
+- `--save-reference`: save the match signature.
+- `--jsonl`: append the JSON line to a file.
+
+**Match regression check.** `--save-reference` (run on the baseline code) stores the per-image
+`(rel_path, status, round(best_score, 4), n_faces)` in `.cache/bench-reference/<label>.json`.
+That directory is personal-derived for inputs, so it is never committed. Every later run compares
+against it and reports only `results_match`, `n_result_diffs` and `max_score_diff`. The gallery is
+one public sample face (insightface `t1`), so almost every image carries a score, and any
+embedding change shows up.
+
+**Current RSS.** A sampler thread reads `ps -o rss=` every 0.2 s during the cold run
+(`rss_peak_current_mb`). `ru_maxrss` stays saturated by the CoreML warm-up.
 
 `run_bench.py` uses a fresh cache under `.cache/bench-<pid>/` for every run and deletes it
 afterwards. Engine creation and warm-up are timed separately and are not counted in images/sec.
@@ -123,14 +141,91 @@ growth hidden below the warm-up peak. A current-RSS sampler is needed before we 
 
 Stop rule: after two consecutive kept experiments that each give < 5%, or after 12 experiments.
 
+# Phase 6a: optimization loop
+
+## Protocol
+
+- One hypothesis at a time, median of 3 runs on **both** datasets.
+- Keep an experiment only if it gains ≥ 3% on its primary dataset, the other dataset loses no more
+  than 3%, `uv run pytest -q` passes (plus `-m integration`), and the match regression check shows
+  0 diffs.
+- Stop after 12 experiments or after two consecutive kept experiments that each gain < 5%.
+
+**Noise.** The M5 throttles under sustained all-core load. Back-to-back runs drifted from 38 to
+31 img/s for identical code. From experiment 3 on, every run starts after a 45 s idle cool-down,
+and close calls were A/B'd in the same session (variant, control, variant). Same-code repeats
+still spread about ±4% on synth (41–44 img/s) and ±3% on inputs.
+
+**Baseline B0** (sequential, committed `ec6020f`; measured with the Phase 6a harness): synth
+**10.59** img/s, inputs **27.38** img/s.
+
 ## Experiment log
 
-_No experiments yet (baseline only)._
+| # | Hypothesis | Primary | Result (median of 3, img/s) | Δ | Decision |
+|---|---|---|---|---|---|
+| 1 | Threaded pipeline per DESIGN §2.2–2.6: feeder + decode pool (`workers`), 1 inference thread, 1 writer, bounded queues, polling ADR-016 stop, 50 ms idle flush; `workers=0` stays sequential | synth | synth 10.59 → **38.38**; inputs 27.38 → **35.34**; 0 result diffs | **+262% / +29%** | **KEPT** |
+| 2 | Worker count 4/6/8/10 (cool-down protocol) | synth | synth 34.85 / 40.79 / **41.01** / 37.65; inputs (no cool-down) 34.1 (4), 33.5 (6), 35.3 (8) | 8 best (6 is −0.5%, within noise) | **KEPT default `workers = min(8, cpu−2)` = 8** (no code change) |
+| 3 | JPEG reduced decode with `cv2.IMREAD_REDUCED_COLOR_{2,4,8}` instead of PIL `draft` (straight to BGR; `PIPELINE_VERSION` 2) | inputs | Pixel-identical on 222/224 synth JPEGs; sequential JPEG decode −9% (7.24 → 6.56 s). inputs 37.48 vs same-session control 37.38; synth 41.59 vs 41.01 | +0.3% / +1.4% (noise) | **REVERTED** (< 3%; decode is not on the critical path for inputs, where inference is 99% busy) |
+| 3b | PyTurboJPEG | – | Not installable via uv alone: the wheel needs the system `libturbojpeg` (Homebrew). Pillow already bundles libjpeg-turbo. | – | **SKIPPED** |
+| 4 | HEIC: `pillow_heif.options.DECODE_THREADS` 1/2/4/8 | synth | 37 HEICs, sequential: 12.66 / 12.51 / 12.55 / 12.44 s. libheif has no reduced-size decode, and the synth HEICs are single-tile (iPhone HEICs are 512 px grids and may differ). | ≤ 1.7% | **REVERTED** (no code change; nothing to gain) |
+| 5 | Recognizer batch size 8/16/64 vs 32 | inputs | 32.44 / 33.28 / 34.37 vs 32: 37.38 (control 35.54 later) | −3% to −13% | **REVERTED** (32 stays; each shape costs a CoreML compile) |
+| 6 | Provider per model (CoreML vs CPU) | inputs | Micro-benchmark on a 1920 px image: detector CoreML 9.9 ms vs CPU 37.5 ms; recognizer batch-32 CoreML 46.6 ms (1.45 ms/face) vs CPU 730 ms (22.8 ms/face) | CPU 3.8× / 16× slower | **REVERTED** (CoreML for both, as before; no code change) |
+| 7 | `SessionOptions.intra_op_num_threads` 2/4 vs default (interleaved 0,2,4,0,2) | inputs | 0: 34.99, 37.84; 2: 32.19, 38.47; 4: 37.94 | within drift (±8% between repeats of the same setting) | **REVERTED** (CoreML runs off the ORT CPU pool; no effect beyond noise) |
+| 8 | `det_size` 480 vs 640, **speed only; not adopted** (needs quality sign-off) | both | inputs 640: 37.69, 38.76 → 480: 41.98, 43.01 (+11%); synth 44.04 → 45.88 (+4%). Faces found: inputs 1617 → 1580 (−2.3%), synth 369 → 367; 311/328 inputs results differ | +11% / +4% | **NOT ADOPTED** (accuracy change) |
+| 9 | SQLite batch size / float16 embeddings | – | Write is 0.01–0.02 s per run (< 0.3% of wall), so the batch size cannot matter. float16 storage changes `round(score, 4)` for 7% of faces (max \|Δ\| 4.9e-5) in a 21k-face simulation, which fails the identical-at-4-decimals rule. The 10k match is already 155 ms. | – | **REVERTED** (not implemented) |
+| 10 | `run` skips engine creation when every ref is enrolled and every input is fresh under `resolve_fingerprint` (the fingerprint `match` uses) | fully cached `run` | wall of `photos-search run` (synth project, fully cached): **5.8 s → 0.23 s**; report.csv byte-identical, report.json identical apart from its timestamp | **−96%** latency | **KEPT** |
+| 11 | Full-batch flush: at ≥ `batch_size` crops embed only whole batches and carry the remainder (fewer padded recognizer calls: inputs 75 → 51 batches, fill 67% → 99%, embed 3.74 → 2.64 s) | inputs | inputs 39.77, 39.68 vs control 37.58 (+5.6%); synth 41.39 vs control 43.32 and 44.22 (−6.4%, reproduced) | +5.6% / −6.4% | **REVERTED** (the other dataset regressed by > 3%) |
+
+The loop stopped after 11 experiments: the list was exhausted. The kept experiments were
+experiment 1 (+262% / +29%) and experiment 10 (fully cached latency −96%). The only remaining lever that moves the
+floor is `det_size` (#8), which needs the quality loop.
+
+## Final results (median of 3, 45 s cool-down; code = baseline + #1 + #10)
+
+| dataset | images | cold wall s | img/s | decode s (%) | detect s (%) | align s (%) | embed s (%) | write s (%) | det busy | infer busy | CPU util | peak RSS MB (ru_maxrss) | peak current RSS MB | cached re-run ms | match ms |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| synth (B0) | 300 | 28.33 | 10.59 | 23.23 (82%) | 4.31 (15%) | 0.05 (0%) | 0.72 (3%) | 0.01 (0%) | 15% | 18% | 1.47 | 1200 | – | 0.4 | 3.1 |
+| **synth (final)** | 300 | 6.82 | **44.00** | 40.92 (603%*) | 5.37 (79%) | 0.10 (2%) | 1.09 (16%) | 0.01 (0%) | **79%** | 98% | 6.89 | 1559 | 1509 | 0.6 | 4.7 |
+| inputs (B0) | 328 | 11.98 | 27.38 | 4.30 (36%) | 3.92 (33%) | 0.13 (1%) | 3.55 (30%) | 0.01 (0%) | 33% | 64% | 1.40 | 1200 | – | 0.4 | 6.6 |
+| **inputs (final)** | 328 | 8.66 | **37.87** | 6.11 (70%*) | 4.46 (52%) | 0.16 (2%) | 3.90 (45%) | 0.02 (0%) | 52% | **99%** | 2.08 | 1200 | 663 | 0.8 | 14.3 |
+
+\* Decode busy time is summed over the 8 decode threads, so it can exceed 100% of wall.
+
+- **Speed-up:** synth 4.2× (10.59 → 44.00 img/s), inputs 1.38× (27.38 → 37.87 img/s). Match
+  results are identical on both datasets (0 diffs at 4 decimals).
+- Engine creation 1.5 s + warm-up 3.8 s (once per process, excluded from img/s). A fully cached
+  `run` no longer pays it (#10).
+- **Synthetic 10k cached match:** 110 ms load + 12 ms matmul + 33 ms reports = **155 ms**.
+
+### Targets
+
+| Target | Result | Verdict |
+|---|---|---|
+| Detector busy ≥ 80% of wall | synth 79–88% across runs (median 79%); inputs **52%** detector, but the inference thread is **99%** busy (detect 52% + embed 45% + align 2%) | Met on synth (borderline). On inputs, decode is no longer the bottleneck. The one inference thread is saturated, and embed (many faces per photo: 4.9/image) takes the rest. Raising detector share further needs a faster recognizer or detector, not more decode. |
+| Cached `match` over 10k images < 2 s | 155 ms | **Met** (13× headroom) |
+| Peak RSS bounded | Peak current RSS: 1481 MB at 300 images vs 1487 MB at 900 (synth ×3 via symlinks); 1314 MB at 100. Inputs: 663 MB. Queues are bounded (§2.3). | **Met.** It does not grow with input count; the level is set by CoreML (~800 MB after warm-up) plus in-flight large decodes. |
+| Zero test regressions | 308 passed / 1 skipped; integration 13 passed; ruff, pyright and doctor all clean | **Met** |
+
+## Final defaults
+
+`workers = min(8, cpu_count − 2)` (8 on the M5), `batch_size = 32`, `det_size = 640`,
+`max_side = 1920`, providers CoreML for both models, ORT thread settings at their defaults.
+Nothing in `config.py` changed.
 
 ## Open issues
 
-- Add a current-RSS sampler (for example, a background thread reading `task_info` or `psutil`,
-  which is not a dependency) to prove bounded memory. `ru_maxrss` is saturated by the CoreML
-  warm-up.
-- Benchmark runs must use a quiet machine. Concurrent agent work skewed the first synth attempt
-  by about 35%.
+- **Tests (test-engineer).** The suite pins `workers=0`, so the threaded path is only partly
+  covered (pipeline.py 80%). A scratchpad copy of the suite run at `workers=4` passes 294/295. The
+  one failure, `test_stop_from_progress_callback`, is a timing artefact: with the fake engine,
+  all 6 images finish inside one 100 ms progress poll, so the stop arrives after everything has
+  committed. Suggested tests: parametrize the pipeline tests over `workers ∈ {0, 4}` and make that
+  test use a slow fake engine; add a test for experiment #10 (a fully cached `run` does not call
+  `_make_engine`).
+- **Experiment #10 semantics.** The fully cached shortcut trusts the provider tag cached from the
+  last engine run, as `match` does. If CoreML later becomes unavailable, the first `run` still
+  uses the cached rows and does not reindex on the CPU fingerprint. That matches ADR-008 for
+  `match`; the architect may want an ADR note.
+- **HEIC.** The synth HEICs are single-tile. Real iPhone grid HEICs could respond to
+  `DECODE_THREADS`, so re-test when a real HEIC library is available.
+- **`det_size` 480** (+11% on inputs) and a faster recognizer are the remaining throughput levers.
+  Both need the quality loop's sign-off.

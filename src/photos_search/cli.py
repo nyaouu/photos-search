@@ -48,7 +48,7 @@ from photos_search.matcher import (
     summarize,
     sweep_thresholds,
 )
-from photos_search.pipeline import PipelineError, index_records
+from photos_search.pipeline import STAGES, PipelineError, index_records
 from photos_search.types import (
     EngineProtocol,
     Gallery,
@@ -507,6 +507,44 @@ def _index_with_progress(
         )
 
 
+def _require(engine: FaceEngine | None) -> FaceEngine:
+    if engine is None:  # pragma: no cover - guarded by the caller
+        raise RuntimeError("engine required")
+    return engine
+
+
+def _fully_cached_index(settings: Settings, records: Sequence[ImageRecord]) -> FaceIndex | None:
+    """Open the cache without model sessions when nothing needs the engine, else None.
+
+    True when the cache exists, every ref photo is enrolled and every input is fresh under the
+    fingerprint that ``match`` would use (``resolve_fingerprint``). Then ``run`` skips the
+    ~4-6 s CoreML load. Any doubt (missing cache or models, stale refs/inputs) returns None.
+    """
+    from photos_search.imageio import scan_images
+
+    if not settings.cache_path.is_file():
+        return None
+    try:
+        fingerprint = resolve_fingerprint(settings)
+    except Exception as exc:  # e.g. models missing: take the normal path
+        logger.debug("fully-cached check skipped: %s", exc)
+        return None
+    index = FaceIndex(settings.cache_path, fingerprint)
+    try:
+        refs = scan_images(settings.refs)
+        cached_refs = index.load_refs(refs)
+        if refs and all(c is not None for c in cached_refs):
+            _fresh, todo = index.split_fresh(records)
+            if not todo:
+                logger.info("all refs and %d inputs cached: skipping model load", len(records))
+                return index
+    except BaseException:
+        index.close()
+        raise
+    index.close()
+    return None
+
+
 def _scan_inputs(settings: Settings, root: Path | None = None) -> list[ImageRecord]:
     from photos_search.imageio import scan_images
 
@@ -540,13 +578,27 @@ def run(
     with _guard(verbose):
         settings = _settings(**_locals_without(locals(), "t0"))
         setup_logging(settings)
-        engine = _make_engine(settings)
-        with _open_index(settings, engine) as index:
+        records = _scan_inputs(settings)
+        _warn_if_empty(records, settings.inputs)
+        engine: FaceEngine | None = None
+        cached_index = _fully_cached_index(settings, records)
+        if cached_index is None:
+            engine = _make_engine(settings)
+        with cached_index or _open_index(settings, _require(engine)) as index:
             gallery = get_gallery(settings, index, engine=engine, allow_enroll=True)
-            records = _scan_inputs(settings)
-            _warn_if_empty(records, settings.inputs)
             index.prune_missing(settings.inputs, records)
-            stats = _index_with_progress(settings, records, engine, index, "indexing")
+            if engine is None:
+                stats = PipelineStats(
+                    n_total=len(records),
+                    n_cached=len(records),
+                    n_processed=0,
+                    n_errors=0,
+                    n_faces=0,
+                    elapsed_s=0.0,
+                    stage_s=dict.fromkeys(STAGES, 0.0),
+                )
+            else:
+                stats = _index_with_progress(settings, records, engine, index, "indexing")
             if stats.interrupted:  # skip match/export: never write partial reports
                 raise _interrupted(stats, t0)
             outcome = _match_and_export(settings, index, gallery, records)
