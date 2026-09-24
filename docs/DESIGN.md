@@ -109,7 +109,7 @@ engineers work in parallel and lets tests use fakes.
 ### 2.2 Threading model (workers > 0)
 
 Constants in `pipeline.py`: `POLL_S = 0.1`, `IDLE_FLUSH_S = 0.05`, `WRITE_BATCH_IMAGES = 64`,
-`WRITE_MAX_DELAY_S = 1.0`, `JOIN_TIMEOUT_S = 30.0`.
+`WRITE_MAX_DELAY_S = 1.0`, `JOIN_TIMEOUT_S = 30.0`, `MAX_PENDING_IMAGES = 64`.
 
 Shared state: `stop_event: threading.Event` (a stop request: Ctrl+C or a thread error),
 `decode_done` and `infer_done` (`threading.Event`, "upstream finished"), and
@@ -161,7 +161,8 @@ def _thread_main(...):
   2. When it gets an item: `inflight.release()`.
      - A `DecodeFailure` goes to `batcher.add_failure(...)`.
      - A `DecodedImage` goes through `detect_and_align` and then `batcher.add(...)`.
-     - If `batcher.n_crops >= batch_size`, it flushes.
+     - If `batcher.n_crops >= batch_size` or `batcher.n_images >= MAX_PENDING_IMAGES`, it
+       flushes.
   3. On `queue.Empty`:
      - Pending work and no new image for `IDLE_FLUSH_S` → it flushes.
      - `decode_done` set and the queue empty → it does a final flush and exits the loop.
@@ -190,7 +191,7 @@ anyway. See ADR-003 and ADR-016.
 | in-flight decodes (semaphore) | `2 × workers` (16 at workers=8) | covers pool + `decoded_q` |
 | `decoded_q` | `maxsize = 2 × workers` | 16 × 1920×1440×3 ≈ 133 MB |
 | decoding originals (PIL buffers) | `workers` | JPEG `draft` keeps it at ≤ 2× the target size. Large non-JPEG images decode under imageio's big-image semaphore (2), so ≤ 2 × 150 MB. |
-| `EmbedBatcher` | `batch_size` crops + the faces of one image, plus the decoded images they reference | 32 × 37 KB + ≤ 33 decoded images (released at flush) |
+| `EmbedBatcher` | `batch_size` crops + the faces of one image, and ≤ `MAX_PENDING_IMAGES` pending images | 32 × 37 KB + ≤ 64 pending images (released at flush) |
 | padded recognizer input | `batch_size` × 112×112×3 | < 2 MB |
 | `write_q` | `maxsize = 4 × batch_size` `ImageFaces` | ~2 KB per face → < 1 MB |
 
@@ -214,7 +215,7 @@ try:
             batcher.add_failure(result)
         else:
             batcher.add(result, *detect_and_align(engine, result))
-        if batcher.n_crops >= batch_size:
+        if batcher.n_crops >= batch_size or batcher.n_images >= MAX_PENDING_IMAGES:
             pending_out += batcher.flush()
         if len(pending_out) >= WRITE_BATCH_IMAGES:
             index.put_many(pending_out)
@@ -259,7 +260,14 @@ Inference-thread utilization = `(detect + align + embed) / elapsed_s`. The Phase
 - **Flush policy** (inference thread): flush when
   1. pending crops ≥ `batch_size`, or
   2. no new decoded image has arrived for `IDLE_FLUSH_S` (50 ms) and there is pending work, or
-  3. the end of input is reached.
+  3. the number of pending images (`batcher.n_images`, including failures and faceless images)
+     reaches `MAX_PENDING_IMAGES` (64), or
+  4. the end of input is reached.
+
+  Rule 3 is a **final-review fix**. Without it, a long run of faceless or failed images arriving
+  faster than 50 ms apart never reaches `batch_size` crops. Those images then stay uncommitted,
+  and their decoded arrays pile up in the batcher. The cap commits them promptly and bounds the
+  batcher's memory. A flush with zero crops runs no model.
   Padding makes small flushes cheap: a batch of 32 takes about 24–50 ms, with no recompile.
 - **Enrollment** uses the same engine, so the 2 crops per ref (plain + flipped) are padded to the
   same shape.
@@ -1178,6 +1186,7 @@ IDLE_FLUSH_S: Final = 0.05
 WRITE_BATCH_IMAGES: Final = 64
 WRITE_MAX_DELAY_S: Final = 1.0
 JOIN_TIMEOUT_S: Final = 30.0
+MAX_PENDING_IMAGES: Final = 64     # batcher flush cap on pending images (§2.6, final-review fix)
 
 class PipelineError(RuntimeError): ...   # wraps a thread's exception (__cause__)
 

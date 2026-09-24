@@ -27,6 +27,9 @@ from conftest import (
 from photos_search.imageio import decode_image, scan_images
 from photos_search.index import FaceIndex
 from photos_search.pipeline import (
+    FLUSH_MAX_AGE_S,
+    FLUSH_MAX_IMAGES,
+    WRITE_BATCH_IMAGES,
     EmbedBatcher,
     PipelineError,
     detect_and_align,
@@ -688,5 +691,177 @@ def test_writer_failure_raises_pipeline_error(
             run(records, engine, wrapped, workers=workers, batch_size=4)
         assert isinstance(exc.value.__cause__, sqlite3.OperationalError)
         assert real.split_fresh(records) == ([], records)
+    assert_no_pipeline_threads()
+    assert_db_consistent(db_path)
+
+
+# --- final review regressions -------------------------------------------------------------------
+
+
+class _RecordingIndex:
+    """Delegates to a FaceIndex and records put_many calls (and whether ``stop`` was set)."""
+
+    def __init__(self, inner: FaceIndex, stop: threading.Event | None = None) -> None:
+        self._inner = inner
+        self._stop = stop
+        self.put_sizes: list[int] = []
+        self.put_before_stop = 0
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+    @property
+    def model_fingerprint(self) -> str:
+        return self._inner.model_fingerprint
+
+    def put_many(self, items) -> None:
+        if self._stop is None or not self._stop.is_set():
+            self.put_before_stop += 1
+        self._inner.put_many(items)
+        self.put_sizes.append(len(items))
+
+
+def test_flush_constants() -> None:
+    assert FLUSH_MAX_IMAGES == WRITE_BATCH_IMAGES == 64
+    assert FLUSH_MAX_AGE_S == 1.0
+
+
+def _faceless(image_factory: Callable[..., Path], n: int) -> None:
+    for i in range(n):
+        image_factory(f"f{i:04d}.png", [], size=(24, 16))
+
+
+BATCH = 32
+FACELESS_N = 3 * FLUSH_MAX_IMAGES + 8  # 200 with the current constant
+STOP_AT = 2 * FLUSH_MAX_IMAGES + 22  # 150
+
+
+@pytest.mark.parametrize("workers", [0, 4])
+def test_faceless_images_are_flushed_and_committed(
+    inputs: Path, db_path: Path, image_factory: Callable[..., Path], workers: int
+) -> None:
+    _faceless(image_factory, FACELESS_N)
+    records = scan_images(inputs)
+    engine = FakeEngine.with_colors()
+    progress: list[int] = []
+    with FaceIndex(db_path, engine.model_fingerprint) as real:
+        idx = _RecordingIndex(real)
+        stats = run(
+            records, engine, idx, workers=workers, batch_size=BATCH, progress=progress.append
+        )
+        assert stats.n_processed == FACELESS_N
+        assert real.split_fresh(records) == (records, [])
+    assert sum(idx.put_sizes) == FACELESS_N
+    assert len(idx.put_sizes) >= 2, idx.put_sizes  # not one single final flush
+    assert sum(progress) == FACELESS_N
+    assert len(progress) >= 2, progress  # progress moves during the run
+    assert engine.embed_calls == [] or sum(engine.embed_calls) == 0
+    assert_no_pipeline_threads()
+
+
+@pytest.mark.parametrize("workers", [0, 4])
+def test_faceless_stop_commits_flushed_work_and_resumes(
+    inputs: Path, db_path: Path, image_factory: Callable[..., Path], workers: int
+) -> None:
+    _faceless(image_factory, FACELESS_N)
+    records = scan_images(inputs)
+    stop = threading.Event()
+    progress: list[int] = []
+    progress_at_stop: list[int] = []
+
+    def slow_then_stop(call: int) -> None:
+        time.sleep(0.002)  # keep the decoded queue busy: no idle flush in threaded mode
+        if call == STOP_AT:
+            progress_at_stop.append(sum(progress))
+            stop.set()
+
+    engine = FakeEngine.with_colors(on_detect=slow_then_stop)
+    with FaceIndex(db_path, engine.model_fingerprint) as real:
+        idx = _RecordingIndex(real, stop)
+        stats = run(
+            records,
+            engine,
+            idx,
+            workers=workers,
+            batch_size=BATCH,
+            progress=progress.append,
+            stop_event=stop,
+        )
+        assert stats.interrupted is True
+        fresh, todo = real.split_fresh(records)
+    assert_no_pipeline_threads()
+    assert_db_consistent(db_path)
+    assert idx.put_before_stop >= 1, "put_many never ran before the stop"
+    assert progress_at_stop and progress_at_stop[0] > 0, "progress never moved before the stop"
+    # At most one un-flushed group (< FLUSH_MAX_IMAGES images) plus in-flight slack is discarded.
+    cap = FLUSH_MAX_IMAGES + 2 * max(workers, 1)
+    assert len(fresh) >= STOP_AT - cap, (len(fresh), idx.put_sizes)
+    assert len(fresh) == stats.n_processed
+    # Progress accuracy: reported images == committed images.
+    assert sum(progress) == len(fresh)
+    with FaceIndex(db_path, engine.model_fingerprint) as real:
+        engine2 = FakeEngine.with_colors()
+        stats2 = run(records, engine2, real, workers=workers, batch_size=BATCH)
+        assert (stats2.n_cached, stats2.n_processed) == (len(fresh), len(todo))
+        assert engine2.detect_calls == len(todo)
+    assert_no_pipeline_threads()
+
+
+@pytest.mark.parametrize("workers", [0, 4])
+def test_progress_equals_committed_after_interrupt_with_faces(
+    inputs: Path, db_path: Path, image_factory: Callable[..., Path], workers: int
+) -> None:
+    _many(image_factory, 60)
+    records = scan_images(inputs)
+    stop = threading.Event()
+    progress: list[int] = []
+
+    def stop_at(call: int) -> None:
+        time.sleep(0.001)
+        if call == 40:
+            stop.set()
+
+    engine = FakeEngine.with_colors(on_detect=stop_at)
+    with FaceIndex(db_path, engine.model_fingerprint) as idx:
+        stats = run(
+            records,
+            engine,
+            idx,
+            workers=workers,
+            batch_size=3,
+            progress=progress.append,
+            stop_event=stop,
+        )
+        assert stats.interrupted is True
+        fresh, _todo = idx.split_fresh(records)
+    assert sum(progress) == len(fresh) == stats.n_processed
+    assert_no_pipeline_threads()
+
+
+def test_thread_start_failure_is_clean(
+    inputs: Path, db_path: Path, image_factory: Callable[..., Path], monkeypatch
+) -> None:
+    _many(image_factory, 12)
+    records = scan_images(inputs)
+    engine = FakeEngine.with_colors()
+    real_start = threading.Thread.start
+    started: list[str] = []
+
+    def start(self: threading.Thread) -> None:
+        if self.name in ("feeder", "inference", "cache-writer"):
+            started.append(self.name)
+            if len(started) == 2:
+                raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    with FaceIndex(db_path, engine.model_fingerprint) as idx:
+        with pytest.raises((PipelineError, RuntimeError)) as exc:
+            run(records, engine, idx, workers=4, batch_size=4)
+        assert "can't start new thread" in str(exc.value) or isinstance(
+            exc.value.__cause__, RuntimeError
+        )
+    monkeypatch.undo()
+    assert len(started) == 2
     assert_no_pipeline_threads()
     assert_db_consistent(db_path)

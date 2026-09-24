@@ -38,6 +38,12 @@ POLL_S: Final = 0.1
 IDLE_FLUSH_S: Final = 0.05
 WRITE_BATCH_IMAGES: Final = 64
 WRITE_MAX_DELAY_S: Final = 1.0
+FLUSH_MAX_IMAGES: Final = WRITE_BATCH_IMAGES
+"""Flush the batcher once this many images are pending, even with few crops (faceless or
+failed images add none). The engine pads every flush to the fixed batch, so the embed shape
+never changes."""
+FLUSH_MAX_AGE_S: Final = WRITE_MAX_DELAY_S
+"""Threaded mode: flush pending images older than this even while decoded_q stays busy."""
 JOIN_TIMEOUT_S: Final = 30.0
 
 STAGES: Final[tuple[str, ...]] = ("decode", "detect", "align", "embed", "write")
@@ -290,7 +296,7 @@ def index_records(
             stage["decode"] += time.perf_counter() - t
             _process_decoded(engine, batcher, result, stage)
             del result
-            if batcher.n_crops >= batch_size:
+            if batcher.n_crops >= batch_size or batcher.n_images >= FLUSH_MAX_IMAGES:
                 take_flush()
             if len(pending_out) >= WRITE_BATCH_IMAGES:
                 commit(pending_out)
@@ -454,15 +460,16 @@ class _ThreadedRun:
 
     def _emit(self, batcher: EmbedBatcher) -> None:
         done = batcher.flush()
-        with self.lock:
-            self._flushed += len(done)
         for item in done:
             if not self._put(self.write_q, item):
                 return  # stop: the rest stay todo
+            with self.lock:
+                self._flushed += 1  # count only images actually handed to the writer
 
     def _inference(self) -> None:
         batcher = EmbedBatcher(self.engine)
         stage: dict[str, float] = {"detect": 0.0, "align": 0.0}
+        first_pending_t = 0.0  # when the oldest pending image entered the batcher
         try:
             while not self.stop.is_set():
                 pending = batcher.n_images > 0
@@ -477,9 +484,15 @@ class _ThreadedRun:
                         break
                     continue
                 self.inflight.release()
+                if batcher.n_images == 0:
+                    first_pending_t = time.perf_counter()
                 _process_decoded(self.engine, batcher, item, stage)
                 del item
-                if batcher.n_crops >= self.batch_size:
+                if (
+                    batcher.n_crops >= self.batch_size
+                    or batcher.n_images >= FLUSH_MAX_IMAGES
+                    or time.perf_counter() - first_pending_t >= FLUSH_MAX_AGE_S
+                ):
                     self._emit(batcher)
         except BaseException as exc:
             self._fail(exc)
@@ -562,9 +575,9 @@ class _ThreadedRun:
             threading.Thread(target=self._writer, name="cache-writer", daemon=True),
         ]
         failure: BaseException | None = None
-        for t in threads:
-            t.start()
         try:
+            for t in threads:  # inside the try: a failed start or Ctrl+C still stops the rest
+                t.start()
             while alive := [t for t in threads if t.is_alive()]:
                 alive[0].join(POLL_S)  # one poll per iteration: progress every <= POLL_S
                 self._report_progress()
@@ -577,6 +590,8 @@ class _ThreadedRun:
         if self.stop.is_set():
             deadline = time.perf_counter() + JOIN_TIMEOUT_S
             for t in threads:
+                if t.ident is None:
+                    continue  # never started
                 t.join(max(0.0, deadline - time.perf_counter()))  # a 2nd Ctrl+C propagates
             if any(t.is_alive() for t in threads):
                 logger.warning("pipeline threads did not stop within %.0f s", JOIN_TIMEOUT_S)

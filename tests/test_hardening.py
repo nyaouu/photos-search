@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 from conftest import (
+    FAKE_FINGERPRINT,
     OTHER_A,
     OTHER_B,
     OTHER_C,
@@ -544,3 +545,62 @@ def test_changed_ref_run_constructs_engine(
     assert result.exit_code == 0, _out(result)
     assert made == [1]
     assert engine.detect_calls == 1  # just the new ref; the input stays cached
+
+
+def test_ref_added_during_engine_free_run_race(
+    cli_project: CliProject, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new ref appears right after the "fully cached?" check (``_fully_cached_index``).
+    Snapshot semantics: this run succeeds with the refs its check saw (no engine, no
+    ValueError, identical reports); the NEXT run constructs the engine and enrolls the new ref."""
+    import photos_search.cli as cli_mod
+    from photos_search.imageio import scan_images
+    from photos_search.index import FaceIndex
+
+    _owner_ref(cli_project, "a.png")
+    _input(cli_project, "x.png")
+    _input(cli_project, "y.png", [(OTHER_A, FACE)])
+    assert _run().exit_code == 0
+    report1 = (cli_project.outputs / "report.csv").read_bytes()
+
+    real_check = cli_mod._fully_cached_index
+    new_ref = cli_project.root / "refs" / "b.png"
+    checks: list[object] = []
+
+    def racing_check(settings, records):
+        result = real_check(settings, records)
+        checks.append(result)
+        save_image(draw_faces((320, 240), [(OWNER, (30, 30, 210, 210))]), new_ref)
+        return result
+
+    made: list[FakeEngine] = []
+
+    def make_engine(settings: object) -> FakeEngine:
+        made.append(FakeEngine.with_colors())
+        return made[-1]
+
+    def new_ref_enrolled() -> bool:
+        recs = [r for r in scan_images(cli_project.root / "refs") if r.rel_path == "b.png"]
+        assert len(recs) == 1
+        with FaceIndex(cli_project.cache_db, FAKE_FINGERPRINT) as idx:
+            return idx.load_refs(recs) != [None]
+
+    monkeypatch.setattr(cli_mod, "_fully_cached_index", racing_check)
+    monkeypatch.setattr(cli_mod, "_make_engine", make_engine)
+    result = _run()
+    out = _out(result)
+    assert result.exit_code == 0, out
+    assert "Traceback" not in out
+    assert "engine required" not in out
+    assert checks and checks[0] is not None  # the check saw a fully cached run
+    assert made == []  # no engine this run
+    assert not new_ref_enrolled()  # the snapshot's refs were used
+    assert (cli_project.outputs / "report.csv").read_bytes() == report1
+
+    monkeypatch.setattr(cli_mod, "_fully_cached_index", real_check)
+    result = _run()
+    assert result.exit_code == 0, _out(result)
+    assert len(made) == 1  # the next run builds the engine for the new ref
+    assert made[0].detect_calls == 1  # only the new ref is decoded; inputs stay cached
+    assert new_ref_enrolled()
+    assert (cli_project.outputs / "report.csv").read_bytes() == report1  # same verdicts

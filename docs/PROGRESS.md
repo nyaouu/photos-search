@@ -135,3 +135,24 @@ Xcode CLT present. uv 0.12.13, Python 3.12 (pinned).
   wall.
 - Open: the threaded path is only partly tested (the suite pins workers=0), so a test follow-up
   is needed; ADRs for the threaded default and for #10.
+
+## Phase 7: Real-world run & release (done)
+
+- docs-writer: README.md (orchestrator fixed a wrong "3.5×" speedup → 1.4×) and docs/USAGE.md.
+  Every documented flag was cross-checked against `--help`, and the README toml example loads
+  via `load_settings`.
+- Final code-reviewer pass (whole codebase, focused on the threaded pipeline): 1 major (the
+  batcher never flushed faceless images while the queue was busy, so nothing was committed until
+  the end; reproduced with 0 put_many calls on 700 images) and 4 minors (progress over-count on
+  stop, thread start outside try, double refs scan in the engine-free run, provider-tag
+  stickiness).
+  FIX iteration 1: FLUSH_MAX_IMAGES = 64 in both modes plus FLUSH_MAX_AGE_S = 1 s in threaded
+  mode, progress counted per committed image, thread start inside the try, a single refs
+  snapshot, ADR-020 note. Tests were verified to fail with the fix disabled.
+- **Final gates (orchestrator):** ruff format ✔, ruff check ✔, pyright 0 errors ✔,
+  **336 passed / 1 skipped**, coverage 87% total (config 96, imageio 93, index 94, matcher 100,
+  export 86, enroll 94, pipeline 95), doctor ✔ (CoreML det + rec, fingerprint 5691c7e4880fa1d3).
+- **Real run (counts only):** 7/7 refs usable. Cold `run` over 328 images: 14 match, 0 review,
+  297 no_match, 17 no_face, 0 error; 37.4 img/s; 14.4 s wall including model load; peak RSS
+  1.27 GB. Cached `run` and `match` 0.21 s wall. The cold report is byte-identical to the
+  production report.

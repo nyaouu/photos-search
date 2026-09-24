@@ -348,9 +348,14 @@ def get_gallery(
     allow_enroll: bool,
 ) -> Gallery:
     """Scan refs, load cached enrollment, enroll non-fresh refs (or raise), build the gallery."""
+    refs = _collect_refs(settings, index, engine=engine, allow_enroll=allow_enroll)
+    return _gallery_from_refs(settings, refs)
+
+
+def _gallery_from_refs(settings: Settings, refs: Sequence[RefFace]) -> Gallery:
+    """Check usability, build the gallery, and log its warnings (once)."""
     from photos_search.enroll import build_gallery
 
-    refs = _collect_refs(settings, index, engine=engine, allow_enroll=allow_enroll)
     _require_usable_refs(settings, refs)
     gallery = build_gallery(refs, flip_augment=settings.flip_augment)
     for w in gallery.warnings:
@@ -513,8 +518,20 @@ def _require(engine: FaceEngine | None) -> FaceEngine:
     return engine
 
 
-def _fully_cached_index(settings: Settings, records: Sequence[ImageRecord]) -> FaceIndex | None:
+@dataclasses.dataclass(frozen=True, slots=True)
+class _CachedRun:
+    """Everything the engine-free ``run`` path needs, from ONE scan of refs."""
+
+    index: FaceIndex
+    ref_records: list[ImageRecord]
+    refs: list[RefFace]
+
+
+def _fully_cached_index(settings: Settings, records: Sequence[ImageRecord]) -> _CachedRun | None:
     """Open the cache without model sessions when nothing needs the engine, else None.
+
+    Returns the ref records and cached refs from the same scan, so the gallery is built from
+    exactly what was checked (a ref added afterwards is picked up by the next run).
 
     True when the cache exists, every ref photo is enrolled and every input is fresh under the
     fingerprint that ``match`` would use (``resolve_fingerprint``). Then ``run`` skips the
@@ -531,13 +548,14 @@ def _fully_cached_index(settings: Settings, records: Sequence[ImageRecord]) -> F
         return None
     index = FaceIndex(settings.cache_path, fingerprint)
     try:
-        refs = scan_images(settings.refs)
-        cached_refs = index.load_refs(refs)
-        if refs and all(c is not None for c in cached_refs):
+        ref_records = scan_images(settings.refs)
+        cached_refs = index.load_refs(ref_records)
+        loaded = [c for c in cached_refs if c is not None]
+        if ref_records and len(loaded) == len(ref_records):
             _fresh, todo = index.split_fresh(records)
             if not todo:
                 logger.info("all refs and %d inputs cached: skipping model load", len(records))
-                return index
+                return _CachedRun(index, ref_records, loaded)
     except BaseException:
         index.close()
         raise
@@ -581,11 +599,15 @@ def run(
         records = _scan_inputs(settings)
         _warn_if_empty(records, settings.inputs)
         engine: FaceEngine | None = None
-        cached_index = _fully_cached_index(settings, records)
-        if cached_index is None:
+        cached = _fully_cached_index(settings, records)
+        if cached is None:
             engine = _make_engine(settings)
-        with cached_index or _open_index(settings, _require(engine)) as index:
-            gallery = get_gallery(settings, index, engine=engine, allow_enroll=True)
+        with cached.index if cached else _open_index(settings, _require(engine)) as index:
+            if cached is not None:  # refs from the same scan that proved them all cached
+                index.prune_missing(settings.refs, cached.ref_records)
+                gallery = _gallery_from_refs(settings, cached.refs)
+            else:
+                gallery = get_gallery(settings, index, engine=engine, allow_enroll=True)
             index.prune_missing(settings.inputs, records)
             if engine is None:
                 stats = PipelineStats(

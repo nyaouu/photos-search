@@ -103,6 +103,7 @@ This re-matches from the cache in < 2 seconds.
 3. If you want to catch more matches, lower `--threshold`.
 4. Use `--min-face-px` to filter out tiny faces (default 40 px); small faces can be unreliable but may be true positives.
 5. Use `--flip-augment` to add horizontally flipped reference embeddings to the gallery (marginal gain; trades matching speed for recall on rotated/profile poses).
+6. Use `--workers 0` to run the sequential pipeline (no threading); useful for debugging or on low-memory machines.
 
 **Labelled evaluation (if you have a positive and negative eval set):**
 
@@ -214,4 +215,16 @@ uv run photos-search doctor
 
 ## Performance
 
-Numbers are filled in after Phase 6 benchmarking. See benchmarks/RESULTS.md.
+Measured on macOS Apple M5 (10 cores, 16 GB) with CoreML for both detector and recognizer.
+
+| Scenario | Throughput | Notes |
+|----------|-----------|-------|
+| Real photos (328 JPEGs, ~2.8 MP) | 37–38 images/s | 1.4× faster than the sequential baseline (27.4 images/s) |
+| Synthetic mixed set (300 images, 1–48 MP) | 44 images/s | 4.2× faster than baseline (10.6 images/s); HEIC is slowest (~336 ms per image) |
+| Fully cached `run` | 0.2 s | skips model loading; instant results |
+| `match` re-tune from cache | 0.2 s | 10,000-image set: 155 ms |
+| Peak memory | ~1.5 GB bounded | 1481 MB at 300 images vs 1487 MB at 900 (memory-independent of input count) |
+
+- **First run** is slower (one-time model download ~280 MB and CoreML compilation a few seconds).
+- **Defaults:** workers 8 (threaded decode pool), batch-size 32 (fixed shape avoids CoreML recompiles).
+- For details, experiments, and ADRs (ADR-019, ADR-020, ADR-021), see `benchmarks/RESULTS.md` and `docs/DECISIONS.md`.

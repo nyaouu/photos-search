@@ -354,6 +354,13 @@ The result is 5.8 s → **0.23 s**, and `report.csv` stays byte-identical.
   This matches the `match` semantics of ADR-008 and ADR-014.
 - **Mitigation:** `doctor` shows the effective providers and the fingerprint. `cache clear` forces
   re-indexing.
+- **Sticky CPU fallback (final review):** the fully cached `run` reads the provider tag stored in
+  `meta`, as `match` does. Suppose an earlier run fell back from CoreML to CPU and stored
+  `det=cpu;…`. Later fully cached runs keep using that CPU-tag cache and never retry CoreML,
+  because no engine is created to refresh the tag.
+  - Results stay valid: the CPU embeddings are consistent with each other.
+  - To return to CoreML, run `photos-search cache clear` and then `run`, or any `run` that needs
+    indexing under the CoreML fingerprint.
 - DESIGN §9.9 "Order of work in `run`" is updated accordingly.
 
 ## ADR-021: Rejected optimizations (Phase 6a)
