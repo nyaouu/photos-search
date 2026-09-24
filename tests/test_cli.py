@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Callable
 from pathlib import Path
 
@@ -28,10 +27,8 @@ COMMANDS = [
 
 
 def _all_output(result) -> str:
-    out = result.output or ""
-    with contextlib.suppress(ValueError):
-        out += result.stderr or ""
-    return out
+    """stdout and stderr, interleaved (CliRunner's ``output`` already mixes both)."""
+    return result.output or ""
 
 
 def test_root_help() -> None:

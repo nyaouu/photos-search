@@ -58,8 +58,8 @@ def dest_for(result: ImageResult, outputs: Path) -> Path | None:
     return None if key is None else outputs.joinpath(*key.split("/"))
 
 
-def atomic_write_text(path: Path, text: str) -> None:
-    """Write to ``<name>.tmp-<pid>``, fsync, then ``os.replace`` onto ``path``."""
+def _write_tmp(path: Path, text: str) -> Path:
+    """Write ``text`` to ``<name>.tmp-<pid>`` beside ``path``, fsync, return the temp path."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
     try:
@@ -67,6 +67,17 @@ def atomic_write_text(path: Path, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    return tmp
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write to ``<name>.tmp-<pid>``, fsync, then ``os.replace`` onto ``path``."""
+    tmp = _write_tmp(path, text)
+    try:
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -228,79 +239,111 @@ def export_results(results: Sequence[ImageResult], outputs: Path, *, mode: str) 
 
     exporter = _Exporter(mode)
     new_entries: dict[str, dict[str, str]] = {}
+    removed_keys: set[str] = set()
+    # (key, src, existed_before) of the file being created right now, for interrupt recovery.
+    current: tuple[str, Path, bool] | None = None
     created = skipped = replaced = removed = failed = 0
-    for key, src in desired.items():
-        dest = outputs.joinpath(*key.split("/"))
-        if _has_symlinked_parent(dest, outputs):
-            logger.warning("refusing to export %s: a parent directory is a symlink", key)
-            failed += 1
-            continue
-        old_entry = (old or {}).get(key)
-        prev_mode = old_entry.get("mode") if old_entry else None
-        # Only a copy made as a hardlink fallback (EXDEV/EPERM) counts as a done hardlink.
-        fallback = mode == "hardlink" and prev_mode == HARDLINK_FALLBACK_MODE
-        if _is_done(dest, src, mode) or (fallback and _is_done(dest, src, "copy")):
-            skipped += 1
-            done_mode = mode if _is_done(dest, src, mode) else HARDLINK_FALLBACK_MODE
-            new_entries[key] = {"src": str(src), "mode": done_mode}
-            continue
-        existed = dest.exists() or dest.is_symlink()
-        if existed and old_entry is None:
-            # Not ours (not in the manifest) and not identical: never touch it (§6.3).
-            logger.warning("not overwriting %s: file exists and was not created by this tool", key)
-            failed += 1
-            continue
-        try:
-            used = exporter.create(src, dest)
-        except OSError as exc:
-            logger.warning("export failed for %s: %s", key, exc)
-            failed += 1
-            if old_entry is not None:
-                new_entries[key] = old_entry  # keep tracking a file we made earlier
-            continue
-        new_entries[key] = {"src": str(src), "mode": used}
-        if existed:
-            replaced += 1
-        else:
-            created += 1
+    try:
+        for key, src in desired.items():
+            dest = outputs.joinpath(*key.split("/"))
+            if _has_symlinked_parent(dest, outputs):
+                logger.warning("refusing to export %s: a parent directory is a symlink", key)
+                failed += 1
+                continue
+            old_entry = (old or {}).get(key)
+            prev_mode = old_entry.get("mode") if old_entry else None
+            # Only a copy made as a hardlink fallback (EXDEV/EPERM) counts as a done hardlink.
+            fallback = mode == "hardlink" and prev_mode == HARDLINK_FALLBACK_MODE
+            if _is_done(dest, src, mode) or (fallback and _is_done(dest, src, "copy")):
+                skipped += 1
+                done_mode = mode if _is_done(dest, src, mode) else HARDLINK_FALLBACK_MODE
+                new_entries[key] = {"src": str(src), "mode": done_mode}
+                continue
+            existed = dest.exists() or dest.is_symlink()
+            if existed and old_entry is None:
+                # Not ours (not in the manifest) and not identical: never touch it (§6.3).
+                logger.warning(
+                    "not overwriting %s: file exists and was not created by this tool", key
+                )
+                failed += 1
+                continue
+            current = (key, src, existed)
+            try:
+                used = exporter.create(src, dest)
+            except OSError as exc:
+                current = None
+                logger.warning("export failed for %s: %s", key, exc)
+                failed += 1
+                if old_entry is not None:
+                    new_entries[key] = old_entry  # keep tracking a file we made earlier
+                continue
+            new_entries[key] = {"src": str(src), "mode": used}
+            current = None
+            if existed:
+                replaced += 1
+            else:
+                created += 1
 
-    if old is not None:
-        stop_dirs = {outputs / "matched", outputs / "_review"}
-        for key, entry in old.items():
-            if key in desired or key in new_entries:
+        if old is not None:
+            stop_dirs = {outputs / "matched", outputs / "_review"}
+            for key, entry in old.items():
+                if key in desired or key in new_entries:
+                    continue
+                rel = _safe_rel(key)
+                if rel is None or rel.parts[0] not in ("matched", "_review"):
+                    continue
+                src_str = entry["src"]
+                src_gone = not os.path.lexists(src_str)
+                if not src_gone and src_str in not_indexed:
+                    # Status unknown this run (e.g. not indexed after a fingerprint change).
+                    new_entries[key] = entry
+                    continue
+                dest = outputs.joinpath(*rel.parts)
+                if _has_symlinked_parent(dest, outputs):
+                    logger.warning("refusing to remove %s: a parent directory is a symlink", key)
+                    failed += 1
+                    new_entries[key] = entry
+                    continue
+                try:
+                    if dest.is_symlink() or dest.is_file():
+                        dest.unlink()
+                        removed += 1
+                    removed_keys.add(key)
+                    _prune_empty_dirs(dest.parent, stop_dirs)
+                except OSError as exc:
+                    logger.warning("could not remove stale export %s: %s", key, exc)
+                    new_entries[key] = entry
+    except BaseException:
+        # Interrupted (Ctrl+C) or unexpected error: record every file we own that is still on
+        # disk, so later runs can verify, replace or clean it up. Then re-raise.
+        entries = dict(new_entries)
+        if current is not None:
+            key, src, existed = current
+            dest = outputs.joinpath(*key.split("/"))
+            if key not in entries and not existed and os.path.lexists(dest):
+                entries[key] = {"src": str(src), "mode": mode}
+        for key, entry in (old or {}).items():
+            if key in entries or key in removed_keys:
                 continue
             rel = _safe_rel(key)
-            if rel is None or rel.parts[0] not in ("matched", "_review"):
-                continue
-            src_str = entry["src"]
-            src_gone = not os.path.lexists(src_str)
-            if not src_gone and src_str in not_indexed:
-                # Status unknown this run (e.g. not indexed after a fingerprint change): keep.
-                new_entries[key] = entry
-                continue
-            dest = outputs.joinpath(*rel.parts)
-            if _has_symlinked_parent(dest, outputs):
-                logger.warning("refusing to remove %s: a parent directory is a symlink", key)
-                failed += 1
-                new_entries[key] = entry
-                continue
-            try:
-                if dest.is_symlink() or dest.is_file():
-                    dest.unlink()
-                    removed += 1
-                _prune_empty_dirs(dest.parent, stop_dirs)
-            except OSError as exc:
-                logger.warning("could not remove stale export %s: %s", key, exc)
-                new_entries[key] = entry
+            if rel is not None and os.path.lexists(outputs.joinpath(*rel.parts)):
+                entries[key] = entry
+        with contextlib.suppress(OSError):
+            _write_manifest(manifest_path, entries)
+        raise
 
-    manifest = {
-        "version": MANIFEST_VERSION,
-        "entries": {k: new_entries[k] for k in sorted(new_entries)},
-    }
-    atomic_write_text(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+    _write_manifest(manifest_path, new_entries)
     stats = ExportStats(created, skipped, replaced, removed, failed)
     logger.info("export: %s", stats)
     return stats
+
+
+def _write_manifest(path: Path, entries: Mapping[str, Mapping[str, str]]) -> None:
+    manifest = {
+        "version": MANIFEST_VERSION,
+        "entries": {k: dict(entries[k]) for k in sorted(entries)},
+    }
+    atomic_write_text(path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
 
 
 # ------------------------------------------------------------------------------ reports
@@ -331,7 +374,6 @@ def write_reports(
     for row in rows:
         writer.writerow(["" if row[c] is None else row[c] for c in REPORT_COLUMNS])
     csv_path = outputs / "report.csv"
-    atomic_write_text(csv_path, buf.getvalue())
 
     doc = {
         "version": REPORT_VERSION,
@@ -341,5 +383,19 @@ def write_reports(
         "results": rows,
     }
     json_path = outputs / "report.json"
-    atomic_write_text(json_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    json_text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+
+    # Write and fsync both temp files first, then swap them in back to back, so an interrupt
+    # can't leave a new CSV beside an old JSON (short of a crash between the two renames).
+    tmps: list[Path] = []
+    try:
+        tmps.append(_write_tmp(csv_path, buf.getvalue()))
+        tmps.append(_write_tmp(json_path, json_text))
+        os.replace(tmps[0], csv_path)
+        os.replace(tmps[1], json_path)
+    except BaseException:
+        for t in tmps:
+            with contextlib.suppress(OSError):
+                t.unlink()
+        raise
     return csv_path, json_path

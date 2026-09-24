@@ -70,3 +70,21 @@ Xcode CLT present. uv 0.12.13, Python 3.12 (pinned).
   same counts; the re-run export was idempotent (14 unchanged); `match` is byte-identical ✔.
 - Carried forward: "images/sec 0.0" on a fully cached run (Phase 4); a fully cached `run`
   still loads the CoreML engine, 6.4 s (Phase 6).
+
+## Phase 4: Harden (done)
+
+- test-engineer audited all 16 hardening cases (EXIF ×8, HEIC/HEIF, alpha, grayscale, CMYK,
+  truncated, corrupt, zero-byte, ≥ 50 MP, unicode/spaces, symlinks (incl. loops and dangling),
+  duplicate names, empty inputs, ref 0/2+ faces, all refs unusable, Ctrl+C in the pipeline, CLI,
+  and export, run logs). 13 were already covered; 18 tests added in `tests/test_hardening.py`,
+  plus the opt-in `tests/test_personal.py` (`-m personal`; passes on the real data; asserts
+  structure only).
+- pipeline-engineer: exit 130 on Ctrl+C with no partial reports, empty-inputs handling,
+  all-refs-unusable exit 1, "n/a (all cached)" throughput, run logs at
+  `.cache/logs/run-<ts>-<pid>.log`.
+- REVIEW: 1 major (Ctrl+C mid-export left exported files outside the manifest, reproduced),
+  5 minors. FIX iteration 1: the manifest is written on interrupt, report temp files are written
+  before both renames, the PID is in the log name, a warning was shown twice, and a vacuous
+  export-interrupt test was rewritten to exercise the real export.
+- Orchestrator gates: ruff ✔, pyright ✔, **300 passed / 1 skipped (personal)**, total coverage
+  84%, doctor ✔; real-data counts unchanged (14/297/17/0).

@@ -139,9 +139,13 @@ _HANDLER_TAG = "_photos_search_handler"
 
 def setup_logging(settings: Settings) -> Path:
     """Console (stderr, WARNING or DEBUG) + file log at INFO. Returns the log file path."""
-    settings.log_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    log_path = settings.log_dir / f"run-{stamp}.log"
+    log_path = _configure_logging(settings, to_file=True)
+    assert log_path is not None
+    return log_path
+
+
+def _configure_logging(settings: Settings, *, to_file: bool) -> Path | None:
+    """Install our handlers (replacing earlier ones). The file log is optional (doctor)."""
     root = logging.getLogger()
     for h in list(root.handlers):
         if getattr(h, _HANDLER_TAG, False):
@@ -150,9 +154,18 @@ def setup_logging(settings: Settings) -> Path:
     level = logging.DEBUG if settings.verbose else logging.INFO
     root.setLevel(level)
 
-    file_handler = logging.FileHandler(log_path, encoding="utf-8")
-    file_handler.setLevel(level)
-    file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    handlers: list[logging.Handler] = []
+    log_path: Path | None = None
+    if to_file:
+        settings.log_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        log_path = settings.log_dir / f"run-{stamp}-{os.getpid()}.log"
+        file_handler = logging.FileHandler(log_path, encoding="utf-8")
+        file_handler.setLevel(level)
+        file_handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+        )
+        handlers.append(file_handler)
     console_handler = RichHandler(
         console=err_console,
         show_time=False,
@@ -160,7 +173,8 @@ def setup_logging(settings: Settings) -> Path:
         rich_tracebacks=settings.verbose,
     )
     console_handler.setLevel(logging.DEBUG if settings.verbose else logging.WARNING)
-    for h in (file_handler, console_handler):
+    handlers.append(console_handler)
+    for h in handlers:
         setattr(h, _HANDLER_TAG, True)
         root.addHandler(h)
     logger.info("settings: %s", json.dumps(settings_to_dict(settings)))
@@ -302,6 +316,30 @@ def _collect_refs(
     ]
 
 
+def _ref_problem(ref: RefFace) -> str:
+    if ref.error is not None:
+        return ref.error
+    if ref.embedding is None:
+        return "no embedding"
+    return "; ".join(ref.warnings) or "low quality"
+
+
+def _require_usable_refs(settings: Settings, refs: Sequence[RefFace]) -> None:
+    """Raise EnrollmentError with one line per ref when no ref is usable."""
+    if any(r.usable for r in refs):
+        return
+    from photos_search.enroll import EnrollmentError
+
+    if not refs:
+        raise EnrollmentError(f"no usable reference faces: no photos found in {settings.refs}")
+    lines = [f"no usable reference faces in {settings.refs}:"]
+    lines += [
+        f"  - {r.record.rel_path}: {_ref_problem(r)}"
+        for r in sorted(refs, key=lambda r: r.record.rel_path)
+    ]
+    raise EnrollmentError("\n".join(lines))
+
+
 def get_gallery(
     settings: Settings,
     index: IndexProtocol,
@@ -313,9 +351,10 @@ def get_gallery(
     from photos_search.enroll import build_gallery
 
     refs = _collect_refs(settings, index, engine=engine, allow_enroll=allow_enroll)
+    _require_usable_refs(settings, refs)
     gallery = build_gallery(refs, flip_augment=settings.flip_augment)
     for w in gallery.warnings:
-        logger.warning("gallery: %s", w)
+        logger.warning("refs: %s", w)
     return gallery
 
 
@@ -384,12 +423,11 @@ def _print_summary(
         for key, n in summarize(results).items():
             table.add_row(key, str(n))
     if stats is not None:
-        rate = stats.n_processed / stats.elapsed_s if stats.elapsed_s > 0 else 0.0
         hit = stats.n_cached / stats.n_total if stats.n_total else 0.0
         table.add_row("indexed this run", str(stats.n_processed))
         table.add_row("index errors", str(stats.n_errors))
-        table.add_row("images/sec", f"{rate:.1f}")
-        table.add_row("cache hit rate", f"{hit:.1%}")
+        table.add_row("images/sec", _rate_text(stats))
+        table.add_row("cache hit rate", f"{hit:.1%}" if stats.n_total else "n/a")
         if stats.interrupted:
             table.add_row("interrupted", "yes")
     if export is not None:
@@ -400,6 +438,43 @@ def _print_summary(
         )
     table.add_row("elapsed", f"{elapsed_s:.2f} s")
     console.print(table)
+    summary: dict[str, Any] = dict(summarize(results)) if results is not None else {}
+    if stats is not None:
+        summary.update(
+            n_total=stats.n_total,
+            n_cached=stats.n_cached,
+            n_processed=stats.n_processed,
+            n_index_errors=stats.n_errors,
+            n_faces_detected=stats.n_faces,
+            index_s=round(stats.elapsed_s, 3),
+            stage_s={k: round(v, 3) for k, v in stats.stage_s.items()},
+            interrupted=stats.interrupted,
+        )
+    if export is not None:
+        summary["export"] = dataclasses.asdict(export)
+    summary["elapsed_s"] = round(elapsed_s, 3)
+    logger.info("summary: %s", json.dumps(summary))
+
+
+def _rate_text(stats: PipelineStats) -> str:
+    """Images/sec over processed images and indexing wall time only."""
+    if stats.n_processed == 0:
+        return "n/a (all cached)" if stats.n_total else "n/a"
+    return f"{stats.n_processed / stats.elapsed_s:.1f}" if stats.elapsed_s > 0 else "n/a"
+
+
+def _warn_if_empty(records: Sequence[ImageRecord], root: Path) -> None:
+    if not records:
+        err_console.print(f"[yellow]no images found under {root}[/yellow]")
+        logger.info("no images found under %s", root)
+
+
+def _interrupted(stats: PipelineStats, t0: float) -> typer.Exit:
+    _print_summary(results=None, stats=stats, elapsed_s=time.perf_counter() - t0)
+    msg = f"interrupted; {stats.n_processed} images indexed, re-run to resume"
+    err_console.print(f"[yellow]{msg}[/yellow]")
+    logger.info(msg)
+    return typer.Exit(EXIT_INTERRUPTED)
 
 
 def _print_stage_times(stats: PipelineStats) -> None:
@@ -469,12 +544,11 @@ def run(
         with _open_index(settings, engine) as index:
             gallery = get_gallery(settings, index, engine=engine, allow_enroll=True)
             records = _scan_inputs(settings)
+            _warn_if_empty(records, settings.inputs)
             index.prune_missing(settings.inputs, records)
             stats = _index_with_progress(settings, records, engine, index, "indexing")
-            if stats.interrupted:
-                _print_summary(results=None, stats=stats, elapsed_s=time.perf_counter() - t0)
-                err_console.print("[yellow]interrupted; outputs left unchanged[/yellow]")
-                raise typer.Exit(EXIT_INTERRUPTED)
+            if stats.interrupted:  # skip match/export: never write partial reports
+                raise _interrupted(stats, t0)
             outcome = _match_and_export(settings, index, gallery, records)
         _print_summary(
             results=outcome.results,
@@ -505,18 +579,15 @@ def enroll(
 
         with _open_index(settings, engine) as index:
             refs_list = _collect_refs(settings, index, engine=engine, allow_enroll=True)
-        gallery: Gallery | None = None
-        build_error: Exception | None = None
-        try:
-            gallery = build_gallery(refs_list, flip_augment=settings.flip_augment)
-        except ValueError as exc:  # EnrollmentError subclasses ValueError
-            build_error = exc
+        if not any(r.usable for r in refs_list):
+            if refs_list:
+                _print_enroll_table(refs_list, None)
+            _require_usable_refs(settings, refs_list)  # raises EnrollmentError (exit 1)
+        gallery = build_gallery(refs_list, flip_augment=settings.flip_augment)
         _print_enroll_table(refs_list, gallery)
-        if build_error is not None:
-            raise build_error
-        assert gallery is not None
-        for w in gallery.warnings:
-            err_console.print(f"[yellow]warning:[/yellow] {w}")
+        for w in gallery.warnings:  # like run: logged once, the console handler renders it
+            logger.warning("refs: %s", w)
+        logger.info("enroll summary: %d refs, %d usable", len(refs_list), gallery.n_usable)
 
 
 def _print_enroll_table(refs: Sequence[RefFace], gallery: Gallery | None) -> None:
@@ -575,11 +646,12 @@ def scan(
         engine = _make_engine(settings)
         with _open_index(settings, engine) as index:
             records = _scan_inputs(settings)
+            _warn_if_empty(records, settings.inputs)
             index.prune_missing(settings.inputs, records)
             stats = _index_with_progress(settings, records, engine, index, "indexing")
-        _print_summary(results=None, stats=stats, elapsed_s=time.perf_counter() - t0)
         if stats.interrupted:
-            raise typer.Exit(EXIT_INTERRUPTED)
+            raise _interrupted(stats, t0)
+        _print_summary(results=None, stats=stats, elapsed_s=time.perf_counter() - t0)
 
 
 @app.command()
@@ -603,16 +675,17 @@ def match(
     t0 = time.perf_counter()
     with _guard(verbose):
         settings = _settings(**_locals_without(locals(), "t0"))
-        setup_logging(settings)
-        # Never creates the cache or downloads models (§6.5): both fail cleanly instead.
+        # Never creates the cache (or its logs dir) or downloads models (§6.5).
         if not settings.cache_path.is_file():
             raise CacheError(
                 f"no cache at {settings.cache_path}; run 'photos-search run' or 'scan' first"
             )
+        setup_logging(settings)
         fingerprint = resolve_fingerprint(settings)
         with FaceIndex(settings.cache_path, fingerprint, create=False) as index:
             gallery = get_gallery(settings, index, engine=None, allow_enroll=False)
             records = _scan_inputs(settings)
+            _warn_if_empty(records, settings.inputs)
             outcome = _match_and_export(settings, index, gallery, records)
         n_missing = sum(1 for r in outcome.results if r.error == NOT_INDEXED_ERROR)
         if n_missing:
@@ -764,10 +837,9 @@ def bench(
                     )
                     if stats.interrupted:
                         raise typer.Exit(EXIT_INTERRUPTED)
-                    rate = stats.n_processed / stats.elapsed_s if stats.elapsed_s else 0.0
                     console.print(
                         f"run {k + 1}: {stats.n_processed} images, {stats.n_faces} faces, "
-                        f"{stats.elapsed_s:.2f} s, [bold]{rate:.1f} images/sec[/bold]"
+                        f"{stats.elapsed_s:.2f} s, [bold]{_rate_text(stats)} images/sec[/bold]"
                     )
                     _print_stage_times(stats)
                     if warm and k == repeat - 1:
@@ -822,7 +894,7 @@ def doctor(
     """Report the environment, providers, models, fingerprint and cache stats."""
     with _guard(verbose):
         settings = _settings(**locals())
-        setup_logging(settings)
+        _configure_logging(settings, to_file=False)  # doctor writes no log file
         problems: list[str] = []
         table = Table(title="photos-search doctor", show_header=False)
         table.add_column("item", style="bold")

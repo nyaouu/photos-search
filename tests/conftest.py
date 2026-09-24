@@ -384,3 +384,67 @@ def assert_db_consistent(db_path: Path) -> None:
         assert mismatched == 0
     finally:
         conn.close()
+
+
+# --------------------------------------------------------------------------------------------
+# Opt-in personal tests
+# --------------------------------------------------------------------------------------------
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Skip ``@pytest.mark.personal`` tests unless ``-m`` explicitly mentions "personal"."""
+    if "personal" in (config.getoption("markexpr", default="") or ""):
+        return
+    skip = pytest.mark.skip(reason="personal data test; opt in with -m personal")
+    for item in items:
+        if "personal" in item.keywords:
+            item.add_marker(skip)
+
+
+# --------------------------------------------------------------------------------------------
+# CLI with a FakeEngine
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass
+class CliProject:
+    root: Path
+    engines: list[FakeEngine]
+    """Engines handed out by the patched ``cli._make_engine``, in order (last one repeats)."""
+
+    @property
+    def cache_db(self) -> Path:
+        return self.root / ".cache" / "index.sqlite3"
+
+    @property
+    def outputs(self) -> Path:
+        return self.root / "outputs"
+
+
+@pytest.fixture
+def cli_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """cwd = tmp_path with empty refs/ and inputs/; ``cli._make_engine`` returns FakeEngines and
+    ``cli.resolve_fingerprint`` returns the fake fingerprint, so no model is ever loaded."""
+    import logging
+
+    import photos_search.cli as cli_mod
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "refs").mkdir()
+    (tmp_path / "inputs").mkdir()
+    project = CliProject(root=tmp_path.resolve(), engines=[FakeEngine.with_colors()])
+    served = [0]
+
+    def make_engine(settings: Any) -> FakeEngine:
+        i = min(served[0], len(project.engines) - 1)
+        served[0] += 1
+        return project.engines[i]
+
+    monkeypatch.setattr(cli_mod, "_make_engine", make_engine)
+    monkeypatch.setattr(cli_mod, "resolve_fingerprint", lambda settings: FAKE_FINGERPRINT)
+    yield project
+    root_logger = logging.getLogger()
+    for h in list(root_logger.handlers):
+        if getattr(h, "_photos_search_handler", False):
+            root_logger.removeHandler(h)
+            h.close()

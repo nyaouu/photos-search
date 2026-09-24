@@ -276,7 +276,8 @@ Inference-thread utilization = `(detect + align + embed) / elapsed_s`. The Phase
 
 The cache is `<cache_dir>/index.sqlite3`, by default `.cache/index.sqlite3`.
 - `cache_dir` is resolved to an absolute path at config load and created on demand.
-- Logs go to `<cache_dir>/logs/run-<YYYYmmdd-HHMMSS>.log`.
+- Logs go to `<cache_dir>/logs/run-<YYYYmmdd-HHMMSS>-<pid>.log`. The PID keeps concurrent runs
+  that start in the same second from sharing a file.
 - `bench` uses a temporary cache at `<cache_dir>/bench-<pid>/index.sqlite3` and removes that
   directory in a `finally` block.
 
@@ -625,6 +626,10 @@ Keys are POSIX paths relative to `outputs/`, sorted. On every export:
    stopping at `matched/` or `_review/`.
 4. Write the new manifest atomically.
 
+The manifest is written in a `finally` block, so it is saved even when export is interrupted
+(Ctrl+C) or fails midway. It records every file created so far, so every tool-created file on disk
+is always listed in the manifest and can be cleaned up by a later run.
+
 Files in `matched/` or `_review/` that are not in the manifest (for example, ones the user added)
 are never touched. If the manifest is missing or unreadable, cleanup is skipped with a WARNING and
 a fresh manifest is written.
@@ -677,10 +682,13 @@ an empty field.
 It contains no timestamps or timings. Together with the single match path (§4.1), this makes
 `match` after `run` **byte-identical**.
 
-Atomic write:
-1. Write to `<name>.tmp-<pid>` in the same directory.
-2. `flush` and `os.fsync`.
-3. `os.replace` onto the final name.
+Atomic write (both reports as a pair):
+1. Write `report.csv.tmp-<pid>` and `report.json.tmp-<pid>` in the same directory. `flush` and
+   `os.fsync` each one.
+2. Only after both temp files are complete, run the two `os.replace` calls back to back (CSV, then
+   JSON).
+3. On failure, remove the temp files. The previous reports are then left untouched.
+This keeps the window in which the two reports disagree down to two renames.
 
 The console summary (counts per status, elapsed time, images/sec, cache hit rate) is printed by
 `cli` and is not written to the files.
@@ -869,7 +877,7 @@ backstop for direct construction.
   - images/sec (processed images only)
   - cache hit rate (`n_cached / n_total`)
 - `--verbose` sets logging to DEBUG and shows tracebacks.
-- Every run also logs to `<cache_dir>/logs/run-<timestamp>.log` at INFO.
+- Every run also logs to `<cache_dir>/logs/run-<YYYYmmdd-HHMMSS>-<pid>.log` at INFO.
 
 ---
 
