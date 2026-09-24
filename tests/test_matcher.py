@@ -417,3 +417,50 @@ def test_recommend_thresholds_separable() -> None:
 def test_recommend_thresholds_none_when_impossible() -> None:
     rows = sweep_thresholds([0.5] * 5, [0.9] * 5)
     assert recommend_thresholds(rows) == (None, None)
+
+
+def test_grouping_with_empty_segments_between_faces() -> None:
+    """reduceat segments: images without face rows (0 faces, error, not indexed) sit between
+    images with faces and must neither receive nor shift another image's faces."""
+    G = unit_vector(1)[None]
+
+    def f(cos: float, seed: int, bbox=(0, 0, 100, 100)):
+        return (near(G[0], cos, seed), bbox, 0.9)
+
+    images = [
+        {"faces": [f(0.2, 1), f(0.7, 2, (1, 1, 90, 90))]},  # 0: best is the 2nd face
+        {"faces": []},  # 1: no_face
+        {"error": "boom"},  # 2
+        {"indexed": False},  # 3
+        {"faces": [f(0.4, 3, (5, 5, 80, 80))]},  # 4: single face, review
+        {"faces": []},  # 5
+        {"faces": []},  # 6
+        {"faces": [f(0.1, 4), f(0.3, 5), f(0.9, 6, (7, 7, 77, 77))]},  # 7: last face best
+        {"faces": [f(0.8, 7, (0, 0, 10, 10))]},  # 8: faces but none eligible
+        {"faces": []},  # 9: trailing empty image
+    ]
+    fm = make_fm(images)
+    assert fm.face_image.tolist() == [0, 0, 4, 7, 7, 7, 8]
+    r = match_images(fm, gallery_of(G), threshold=T, review_threshold=RT, min_face_px=40)
+    assert [x.status for x in r] == [
+        MatchStatus.MATCH,
+        MatchStatus.NO_FACE,
+        MatchStatus.ERROR,
+        MatchStatus.ERROR,
+        MatchStatus.REVIEW,
+        MatchStatus.NO_FACE,
+        MatchStatus.NO_FACE,
+        MatchStatus.MATCH,
+        MatchStatus.NO_MATCH,
+        MatchStatus.NO_FACE,
+    ]
+    assert [x.n_faces for x in r] == [2, 0, 0, 0, 1, 0, 0, 3, 1, 0]
+    assert r[0].best_score == pytest.approx(0.7, abs=1e-4)
+    assert r[0].best_bbox == pytest.approx((1, 1, 90, 90))
+    assert r[4].best_score == pytest.approx(0.4, abs=1e-4)
+    assert r[4].best_bbox == pytest.approx((5, 5, 80, 80))
+    assert r[7].best_score == pytest.approx(0.9, abs=1e-4)
+    assert r[7].best_bbox == pytest.approx((7, 7, 77, 77))
+    assert r[8].best_score is None
+    for i in (1, 2, 3, 5, 6, 9):
+        assert r[i].best_score is None and r[i].best_bbox is None

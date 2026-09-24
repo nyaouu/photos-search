@@ -450,3 +450,26 @@ def test_run_log_file(
         assert len(ln) < 5000
         assert len(re.findall(r"-?\d+\.\d{3,}", ln)) < 32, ln[:200]
     assert "\x00" not in text
+
+
+# --- regression: run then match are byte-identical (fake engine) -------------------------------
+
+
+def test_run_then_match_byte_identical_fake(
+    cli_project: CliProject, bad_file_factory: Callable[[str, str], Path]
+) -> None:
+    _owner_ref(cli_project)
+    _input(cli_project, "a.png")
+    _input(cli_project, "sub/b.png", [(OTHER_A, FACE)])
+    _input(cli_project, "c.png", [])
+    bad_file_factory("d.jpg", "garbage")
+    result = _run()
+    assert result.exit_code == 0, _out(result)
+    csv1 = (cli_project.outputs / "report.csv").read_bytes()
+    json1 = (cli_project.outputs / "report.json").read_bytes()
+    detect_calls = cli_project.engines[-1].detect_calls
+    result = _invoke("match")
+    assert result.exit_code == 0, _out(result)
+    assert (cli_project.outputs / "report.csv").read_bytes() == csv1
+    assert (cli_project.outputs / "report.json").read_bytes() == json1
+    assert cli_project.engines[-1].detect_calls == detect_calls  # match never ran the engine

@@ -88,3 +88,28 @@ Xcode CLT present. uv 0.12.13, Python 3.12 (pinned).
   export-interrupt test was rewritten to exercise the real export.
 - Orchestrator gates: ruff ✔, pyright ✔, **300 passed / 1 skipped (personal)**, total coverage
   84%, doctor ✔; real-data counts unchanged (14/297/17/0).
+
+## Phase 5: Test & verify (done)
+
+- test-engineer: `tests/integration/test_pipeline_real.py`, 6 real-model tests on CoreML:
+  - one enrolled face matches its EXIF-rotated (3/6/8), rescaled (0.5×/2×), and PNG/WebP/HEIC
+    copies at > 0.6, with correct oriented-coordinate bboxes (IoU > 0.5);
+  - other faces score < 0.35; face-removed and no-face negatives don't match;
+  - the CLI `run` → `match` output is byte-identical with the real engine.
+  Plus a reduceat grouping test with empty, error, and not-indexed images between face images.
+- Gates (orchestrator): ruff format ✔, pyright ✔, **308 passed / 1 skipped**, coverage 85% total
+  (config 96, imageio 93, index 94, matcher 100, export 86, enroll 94), doctor ✔.
+  `ruff check` is clean on everything except the in-progress `benchmarks/` files (not in this
+  commit). Integration suite: 24.6 s; unit suite: 1.9 s.
+- REVIEW: the Phase 5 diff is tests only. The orchestrator reviewed it directly (no separate
+  code-reviewer run), confirming the real-model tests use tmp_path fixtures only.
+
+## Phase 6b: Quality loop (unlabelled analysis)
+
+- No labelled eval set, so `docs/EVAL.md` is a cache-only score analysis:
+  - lowest match 0.603, highest non-match 0.348; no image scores between 0.35 and 0.60;
+  - every match threshold from 0.35 to 0.60 gives the same 14 matches;
+  - `min_face_px` 20 would add 1 match (a 38 px face scoring 0.54); flip augmentation adds no
+    matches and raises non-match scores more than match scores.
+- Decision: keep 0.45/0.35, min_face_px 40, flip off (no ADR needed: defaults unchanged).
+  Open item for the owner: a labelled eval set.
