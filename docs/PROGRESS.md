@@ -45,3 +45,28 @@ Xcode CLT present. uv 0.12.13, Python 3.12 (pinned).
   death; 4 major). **FIX iteration 1:** all 12 addressed (ADR-013..017). Gates: ruff format, ruff
   check, and pyright clean (orchestrator re-run).
 - Interfaces frozen. Further `types.py` changes need an ADR.
+
+## Phase 3: MVP (VERIFY green, REVIEW pending)
+
+- BUILD (parallel, disjoint ownership): vision-engineer (engine, imageio, enroll),
+  pipeline-engineer (config, index, sequential pipeline, matcher, export, cli), test-engineer
+  (257 tests, incl. 7 integration tests on the real models).
+- Orchestrator gate run: ruff check ✔, pyright 0 errors ✔, pytest 257 passed ✔, doctor ✔
+  (CoreML on det + rec). `ruff format --check` initially failed on Python blocks inside
+  `docs/DESIGN.md` (ruff 0.16 formats Markdown code blocks). Those are signature stubs, so
+  `docs/` is excluded from ruff.
+- Coverage: matcher 100, config 96, index 95, enroll 94, imageio 90, export 89 (all ≥ 85 ✔);
+  pipeline 85, engine 77, cli 35; total 78.
+- **Smoke run on real data** (counts only): 7/7 refs usable (mean_sim 0.52–0.72).
+  `run`: 328 images → 14 match, 0 review, 297 no_match, 17 no_face, 0 error.
+  26.3 img/s cold (sequential pipeline), 19.4 s wall, peak RSS 1.27 GB.
+  Score gap: lowest match 0.603, highest non-match 0.348.
+- `match` from cache: 0.16 s in-process (0.47 s including interpreter start). Reports are
+  byte-identical to `run` ✔.
+- REVIEW: code-reviewer found 0 blockers, 3 majors (float32 threshold boundary; hardlink
+  surviving a switch to copy mode; replacing unmanaged user files in outputs/), and 8 minors.
+- FIX iteration 1: all routed to owners (pipeline 9, vision 2, tests 8+, architect ADR-018).
+  Orchestrator re-verify: ruff ✔, pyright ✔, **280 passed**, doctor ✔; real-data `run` has the
+  same counts; the re-run export was idempotent (14 unchanged); `match` is byte-identical ✔.
+- Carried forward: "images/sec 0.0" on a fully cached run (Phase 4); a fully cached `run`
+  still loads the CoreML engine, 6.4 s (Phase 6).

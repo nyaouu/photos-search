@@ -283,3 +283,22 @@ raised only when both are explicit and `review_threshold > threshold`.
 
 **Consequences.** Data-safety rules are enforced by construction. Single-flag threshold tuning just
 works; the review band is empty when clamped (logged at INFO).
+
+## ADR-018: Status thresholds compare the 4-decimal rounded score
+
+**Context.** Phase 3 code review found that a float32 score of 0.44999999 compared below the float64
+threshold 0.45. The image got status `review` while the report showed `best_score` 0.45, so the
+report contradicted itself.
+
+**Decision.** Status is decided on `round(float(score), 4)`, which is exactly the value written to
+`report.csv` and `report.json`. The comparisons are `rounded >= threshold` → `match` and
+`rounded >= review_threshold` → `review`. The `evaluate` threshold sweep uses the same rounded
+scores. This supersedes the "compare the float32 score" wording in the first DESIGN §4.2.
+
+**Consequences.** Status and reported score always agree, and users can reason about thresholds
+from the report alone. The effective resolution is 1e-4, far below both embedding noise and CoreML
+vs CPU drift. `match` and `evaluate` stay consistent.
+
+The same review also decided the export safety rules in DESIGN §6.3.1 and a `match` that never
+creates the cache or downloads models (§6.5). These refine ADR-006 and ADR-008 and change no
+product behavior.

@@ -489,7 +489,11 @@ That is why their reports are byte-identical (the Phase 5 regression test).
 
 Details:
 - `n_faces` always counts all detected faces, including ineligible ones.
-- Comparisons use the float32 score cast to a Python `float`. The report rounds to 4 decimals.
+- Status is decided on the **rounded** score `round(float(score), 4)`, which is exactly the
+  value written to the reports. Both thresholds are compared with `>=` against that rounded value,
+  so the status and the reported score always agree. For example, a float32 score of 0.44999999
+  is reported as 0.45 and gets `match` at threshold 0.45 (ADR-018).
+- `evaluate`'s threshold sweep uses the same rounded scores.
 - A score equal to a threshold gets the higher status (`>=`).
 - When two faces have the same score, the one with the lowest `face_idx` wins.
 
@@ -517,8 +521,9 @@ Images with `img_best == -inf` get `no_match` and a null score.
 `evaluate --positives DIR --negatives DIR`:
 1. Indexes both directories through the normal pipeline and cache.
 2. Matches them against the gallery.
-3. Sweeps thresholds from 0.20 to 0.70 in steps of 0.01. Images with `best_score is None` count as
-   score −1, so they are predicted negative.
+3. Sweeps thresholds from 0.20 to 0.70 in steps of 0.01 over the 4-decimal rounded scores (the
+   same values `match` uses, ADR-018). Images with `best_score is None` count as score −1, so they
+   are predicted negative.
 
 Recommendations:
 - `match` = the threshold with the highest recall among those with precision ≥ 0.98.
@@ -624,6 +629,31 @@ Files in `matched/` or `_review/` that are not in the manifest (for example, one
 are never touched. If the manifest is missing or unreadable, cleanup is skipped with a WARNING and
 a fresh manifest is written.
 
+### 6.3.1 Export safety rules (Phase 3 review)
+
+- **(a) Mode switches are honoured.**
+  - The "already done" check is specific to each mode: copy needs a regular file that is not
+    `samefile` with the source, hardlink needs `samefile`, and symlink needs `readlink` to equal
+    the source.
+  - Switching mode between runs therefore replaces the dest atomically.
+  - `copy` never leaves a hardlink to the source in place, because a user editing the copy would
+    modify the input.
+- **(b) Pre-existing files are never replaced.**
+  - This applies to a dest path that already exists but is not in the manifest (user-made or
+    unknown origin).
+  - Such a path is skipped, logged at WARNING, and counted in `ExportStats.failed`.
+  - Only manifest-tracked dests may be replaced or removed.
+- **(c) "Not indexed" results do not trigger cleanup.**
+  - A result whose status is `error` with the "not indexed" message (§4.2) never removes that
+    input's existing export.
+  - Its manifest entry is carried over unchanged, so a partial cache cannot wipe previous exports.
+- **(d) No writes or deletes through symlinked directories.**
+  - Before creating, replacing or deleting a dest, every existing path component between
+    `outputs/` and the dest's parent must be a real directory (`not is_symlink()`).
+  - Otherwise the entry is skipped and counted as failed, and empty-dir pruning stops there.
+  - This stops a symlink planted inside `outputs/` from redirecting writes into `inputs/`, `refs/`
+    or anywhere else.
+
 ### 6.4 Reports
 
 Rows:
@@ -666,7 +696,15 @@ The console summary (counts per status, elapsed time, images/sec, cache hit rate
 - lets a ref file that was removed simply drop out of the gallery. This needs no decoding, so it is
   allowed, and it logs an INFO message.
 
-`match` never decodes images and never creates ORT sessions (ADR-008).
+`match` never decodes images and never creates ORT sessions (ADR-008). It also never **creates**
+the cache or **downloads** models:
+- If `<cache_dir>/index.sqlite3` does not exist, `match` exits 1 with
+  `no cache at <path>; run 'photos-search run' or 'scan' first`. It opens the index without
+  `mkdir` or schema creation.
+- If the model files are missing, it exits 1 with
+  `models not found in <dir>; run 'photos-search doctor' or 'run'`.
+  It computes the fingerprint with the non-downloading `engine.model_paths`, via
+  `fingerprint_from_settings(..., download=False)`.
 
 ---
 
@@ -969,6 +1007,10 @@ def provider_short_name(provider: str) -> str:
 def expected_provider_tag(preference: str) -> str:
     """'det=<x>;rec=<x>' from select_providers(preference)[0]. No sessions."""
 
+def model_paths(model_dir: Path = DEFAULT_MODEL_DIR) -> tuple[Path, Path]:
+    """Return (det_path, rec_path) WITHOUT downloading; EngineError if either is missing.
+    Used by match and cache."""
+
 def ensure_models(model_dir: Path = DEFAULT_MODEL_DIR) -> tuple[Path, Path]:
     """Return (det_path, rec_path). Downloads buffalo_l via
     insightface.utils.storage.ensure_available if missing; EngineError on failure."""
@@ -983,9 +1025,11 @@ def compute_model_fingerprint(
     """DESIGN §3.5 (includes PIPELINE_VERSION and NMS_THRESH). 16 hex chars. No sessions."""
 
 def fingerprint_from_settings(
-    settings: Settings, *, provider_tag: str, model_dir: Path = DEFAULT_MODEL_DIR
+    settings: Settings, *, provider_tag: str, model_dir: Path = DEFAULT_MODEL_DIR,
+    download: bool = True,
 ) -> str:
-    """ensure_models + compute_model_fingerprint. Used by match, cache and doctor."""
+    """(ensure_models if download else model_paths) + compute_model_fingerprint.
+    Used by match (download=False), cache and doctor."""
 
 class FaceEngine:  # implements EngineProtocol
     def __init__(
@@ -1081,8 +1125,10 @@ def read_meta(path: Path, key: str) -> str | None:
     Needs no fingerprint; used before the fingerprint is known (§3.5)."""
 
 class FaceIndex:  # implements IndexProtocol
-    def __init__(self, path: Path, model_fingerprint: str) -> None:
-        """mkdir parents; connect; PRAGMAs (§3.2); create schema.
+    def __init__(self, path: Path, model_fingerprint: str, *, create: bool = True) -> None:
+        """With create=False (used by match), raise CacheError if the file is missing, and
+        do not mkdir or create the schema. Otherwise: mkdir parents; connect; PRAGMAs (§3.2);
+        create schema.
         Checks schema_version (newer → CacheError) and sets meta last_fingerprint.
         Path(':memory:') is allowed for tests."""
     def __enter__(self) -> FaceIndex: ...
@@ -1187,7 +1233,8 @@ def face_scores(fm: FaceMatrix, gallery: Gallery) -> FloatArray:
 
 def assign_status(
     best_score: float | None, n_faces: int, *, threshold: float, review_threshold: float
-) -> MatchStatus: ...
+) -> MatchStatus:
+    """Compares round(float(best_score), 4) >= threshold / review_threshold (ADR-018)."""
 
 def summarize(results: Sequence[ImageResult]) -> dict[str, int]:
     """Counts for every MatchStatus value (zeros included) plus 'total'. Fixed key order."""
@@ -1203,6 +1250,7 @@ def sweep_thresholds(
     *, start: float = 0.20, stop: float = 0.70, step: float = 0.01,
 ) -> list[SweepRow]:
     """Inclusive of stop; use round(start + i*step, 2) to avoid float drift.
+    Scores are compared after round(float(s), 4), as in assign_status.
     None is never positive. precision = 1.0 when tp+fp == 0."""
 
 def recommend_thresholds(rows: Sequence[SweepRow]) -> tuple[float | None, float | None]:
