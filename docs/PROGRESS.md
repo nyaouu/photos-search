@@ -30,3 +30,18 @@ Xcode CLT present. uv 0.12.13, Python 3.12 (pinned).
   prerequisite for recon and too small to be worth a delegation round trip.
 - insightface 2.0 differs from 0.7.x (manifest packages, a CoreML compile cache, static SCRFD
   shapes). CLAUDE.md records the verified API.
+
+## Phase 2: Plan & design (done)
+
+- architect wrote PLAN.md, DESIGN.md, DECISIONS.md (ADR-001..007), types.py.
+- **Custom agents:** `.claude/agents/*` are not loadable mid-session (`Agent type 'architect' not
+  found`). From here on every delegation is a general-purpose agent that adopts the role file
+  (ADR-007).
+- **Orchestrator measurement (R1):** CoreML recompiles the recognizer on every new batch shape
+  (2–7 s each) and keeps only the latest shape. With a stable shape: batch 16 = 24 ms,
+  batch 64 = 98 ms. Decision: always pad to a fixed batch (ADR-013).
+- CoreML vs CPU embedding cosine ≥ 0.9974, so the provider joins the fingerprint (ADR-014).
+- code-reviewer design review: 12 findings (1 blocker: pipeline deadlock on Ctrl+C or thread
+  death; 4 major). **FIX iteration 1:** all 12 addressed (ADR-013..017). Gates: ruff format, ruff
+  check, and pyright clean (orchestrator re-run).
+- Interfaces frozen. Further `types.py` changes need an ADR.
