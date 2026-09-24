@@ -1,0 +1,57 @@
+[project]
+name = "photos-search"
+version = "0.1.0"
+description = "Fast, local, face-based photo finder (InsightFace buffalo_l + ONNX Runtime)"
+readme = "README.md"
+authors = [
+    { name = "nyaouu", email = "kantspong55158@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "insightface>=2.0",
+    "numpy>=2.5.3",
+    "onnxruntime>=1.30.0",
+    "opencv-python-headless>=5.0.0.93",
+    "pillow>=12.3.0",
+    "pillow-heif>=1.8.0",
+    "rich>=15.0.0",
+    "typer>=0.27.2",
+]
+
+[project.scripts]
+photos-search = "photos_search:main"
+
+[build-system]
+requires = ["uv_build>=0.12.13,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.414",
+    "pytest>=9.1.1",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.16.8",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["benchmarks/data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "PERF", "RUF"]
+
+[tool.pyright]
+typeCheckingMode = "standard"
+pythonVersion = "3.12"
+include = ["src"]
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "integration: uses real InsightFace models (slower)",
+    "personal: runs on the owner's real refs/ and inputs/ (opt-in: -m personal)",
+]
