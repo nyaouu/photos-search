@@ -478,3 +478,404 @@ matches".
 - **Consequences.** This replaces the earlier "kept entries persist (harmless)" wording. A user's
   edit to an export is never lost. `kept_missing` now counts only kept files that still exist.
   `types.py` is unchanged.
+
+## ADR-024: Source abstraction; Drive files are ordinary `ImageRecord`s
+
+**Context.** DRIVE_PROMPT §5b asks for a `Source` protocol shared by local folders and public
+Google Drive links, with zero change to local behaviour. RECON §9 shows that everything after
+discovery works on `ImageRecord`s keyed by `str(path)`, `size` and `mtime_ns`, and that about 500
+tests build `ImageRecord` and `ImageResult` positionally.
+
+**Decision.** (docs/drive/DESIGN.md §4.)
+- Contracts live in `src/photos_search/sources/base.py` (stdlib + `types` only, never httpx):
+  `Source`, `DriveSourceProtocol`, `DriveClientProtocol`, `DriveIndexProtocol`,
+  `DriveDownloader`, callable Protocols for every cross-module function, frozen dataclasses
+  (`SourceItem`, `DriveItem`, `DriveRoot`, `DriveLink`, `ListingResult`, ...), enums, constants
+  and exceptions.
+- `SourceItem` wraps an `ImageRecord` (plus `DriveItem` metadata for Drive) instead of replacing
+  it. `LocalSource(root).records()` is `imageio.scan_images(root)`; local records are unchanged.
+- A Drive file is `ImageRecord(path=Path("drive:<fileId>"), rel_path="drive/<root dir>/<path>",
+  size=<files.size>, mtime_ns=0, version_key=<md5 or size+modifiedTime>)`. `drive:` paths are
+  never absolute, so no filesystem-prefix logic (`prune_missing`, local export identity) can
+  match them.
+- `types.py`, additive only: `ImageRecord.version_key: str = ""` (trailing, defaulted) and
+  `PipelineStats.n_fetch_failed: int = 0`. `types.IndexProtocol` gets no new methods (Drive
+  methods are in `DriveIndexProtocol`, so existing fakes still satisfy it).
+
+**Consequences.** Matcher, face matrix, status rules, and `ImageResult` need no change; a Drive
+result's `abs_path` is `Path("drive:<id>")`. Code must decide "is Drive" from
+`is_drive_source_id(str(abs_path))`, never from `rel_path` (a local folder can be named `drive`).
+Using `Path` for a non-path is a deliberate, documented trade-off to avoid changing a frozen type
+used everywhere; only the decode step ever touches `record.path` as a file, and Drive records
+never reach it (ADR-026). Refs stay local.
+
+## ADR-025: Additive cache migration tracked by `schema_revision`; `SCHEMA_VERSION` stays 1
+
+**Context.** Existing local rows must stay fresh without a re-scan, `match` opens the cache with
+`create=False`, and there is no migration mechanism (RECON §3.3). The orchestrator recommended a
+`schema_version` 1 → 2 migration, but `tests/test_index.py` asserts `SCHEMA_VERSION == 1` and
+`meta.schema_version == "1"`, and all existing tests must pass unchanged. A version bump would
+also make older binaries refuse the file, although the change is backward compatible.
+
+**Decision.** (DESIGN §6.)
+- `SCHEMA_VERSION` keeps meaning "readers older than this cannot use the file" and stays 1. A new
+  `meta.schema_revision` (`index.SCHEMA_REVISION = 1`) tracks additive migrations.
+- Revision 1, in one `BEGIN IMMEDIATE` transaction on every open (including `create=False` and
+  new databases, which run the unchanged v1 DDL first): `ALTER TABLE images ADD COLUMN
+  version_key TEXT NOT NULL DEFAULT ''` (guarded by `PRAGMA table_info`), `CREATE TABLE IF NOT
+  EXISTS drive_roots` and `drive_items`, two indexes, and `schema_revision = '1'`. Idempotent,
+  rolled back on any error.
+- Freshness adds `images.version_key = want.version_key`. Local rows and local records both have
+  `''`, so local freshness is unchanged. Drive freshness = same `drive:<id>` + same `version_key`
+  + same fingerprint (`mtime_ns` is always 0 and `size` is implied by the version key).
+- Mapping Drive's version into `size`/`mtime_ns` alone was rejected: an md5 does not fit an
+  integer column without hashing tricks, and a separate column keeps the local semantics provably
+  untouched.
+- `clear()` also deletes `drive_items` and `drive_roots` (other people's file names).
+
+**Consequences.** No re-scan; old binaries can still open a migrated cache (they ignore the new
+column and tables). `match` gains one write on the first open of an old cache (it already wrote
+`last_fingerprint`). A future non-additive change bumps `SCHEMA_VERSION` as before. Drive
+renames re-use cached embeddings (the version key does not change).
+
+**Amendment (design review 1).**
+- The migration runs after the existing `schema_version > 1` refusal.
+- `drive_items` gains `skip_reason` (so `match` can rebuild the reported-skip rows) and
+  `complete_listing_id`. `drive_roots` gains `last_complete_listing_id` and `link_ids` (link ids
+  of shortcut roots).
+- An incomplete listing never replaces the last complete snapshot: `load_drive_items` returns
+  the rows of the last listing merged with the rows of the last complete listing (one per file;
+  on a `rel_path` collision the newer listing wins). `run` always uses its own listing.
+
+## ADR-026: Bytes decoding and an optional `fetch` hook; fetch failures are never cached
+
+**Context.** Decoding is path-based (`_decode(path)` with a suffix-dependent MPO draft rule) and
+runs inside the decode pool threads, where `inflight = 2*workers` already bounds work (RECON §6).
+
+**Decision.** (DESIGN §4.6, §4.7.)
+- vision-engineer adds `imageio.decode_bytes(record, data, max_side, *, suffix=None,
+  orig_size=None)` sharing one core with `_decode`, with the same empty-file message and the MPO
+  rule driven by the suffix of `record.rel_path` (the sanitizer keeps image suffixes).
+- `index_records(..., fetch: FetchFn | None = None)`. `fetch=None` runs today's code. With a
+  fetch, each pool thread calls `fetch(record) -> FetchedBlob`, decodes the bytes, and closes the
+  blob, which releases its reservation in the client's byte budget (512 MB), so bytes are bounded
+  through decode.
+- Local and Drive records are indexed in two sequential `index_records` calls (local first,
+  unchanged; Drive with `workers = drive concurrency`), so Drive downloads run in the decode pool
+  and overlap with inference.
+- `FetchError` (per item) is logged, counted in `PipelineStats.n_fetch_failed`, and **not
+  written** to the cache: transient failures (quota, rate limit, offline) must be retried next
+  run, while cached errors would count as fresh forever. Only failures of fully downloaded,
+  verified bytes (decode/detect errors) are cached, as for local files. Other exceptions from
+  `fetch` abort with `PipelineError`.
+
+**Consequences.** Pixel identity between local and Drive decoding is testable with one matrix.
+Local and Drive indexing do not overlap each other (a Phase 6 experiment). A file that always
+fails to download is re-attempted every run (visible as `error` with an `error_reason`).
+
+**Amendment (design review 1).**
+- `index_records(..., decode_limit=None)`: in fetch mode a per-call `BoundedSemaphore(decode_limit)`
+  (default `workers`; the CLI passes `settings.workers`) wraps `decode_bytes`. Download
+  concurrency therefore no longer multiplies full-resolution decodes.
+- Fetch-mode queues are sized by `decode_limit`: `decoded_q = 2*decode_limit` and
+  `inflight = workers + 2*decode_limit`.
+- The sequential path (`workers == 0`) handles fetch failures inline with the same rules.
+- `FetchError(suppressed=True)` (breaker open, ADR-036) is logged at DEBUG.
+- `decode_bytes` has no `orig_size` parameter (ADR-034).
+
+## ADR-027: Report columns and JSON keys only when a Drive source is present
+
+**Context.** DRIVE_PROMPT §5b asks for `source_kind, source_id, web_link, error_reason`; the local
+reports must stay byte-identical (locked by tests and the Phase 0 baseline).
+
+**Decision.** (DESIGN §12.)
+- `write_reports(..., sources: ReportSources | None = None)`. `None` executes today's code.
+- With Drive: CSV header `REPORT_COLUMNS + SOURCE_REPORT_COLUMNS`; each row gets the four extra
+  keys after `error`; report.json gets `"sources"` (one summary per source, no timestamps)
+  between `"summary"` and `"results"`; `"version"` stays 1 (additive).
+- Order: `(rel_path, kind_rank, source_id)`, which equals today's `rel_path` order for local-only
+  data.
+- Drive image candidates skipped as `too_large` or `cannot_download` get `error` rows; other
+  skips (non-images, Google-native, duplicates, hidden) appear only in `sources[].skipped`.
+- `error_reason`: `""`, `decode_failed`, `not_indexed`, a `DriveErrorReason`, or a reported
+  `SkipReason`; a fetch failure's plain message replaces the `error` text.
+
+**Consequences.** Consumers of local reports see no change. A mixed report has ten columns;
+re-running an unchanged Drive folder reproduces the same bytes.
+
+## ADR-028: Separate Drive export namespace with a per-root manifest; cleanup needs a complete listing
+
+**Context.** Local export identity is `(st_dev, st_ino)` of a source file, which Drive items do not
+have; sharing `outputs/.manifest.json` would let one source's run classify the other's entries
+(RECON §10 risk 3). DRIVE_PROMPT §2 rule 2 forbids cleanup after an incomplete listing.
+
+**Decision.** (DESIGN §11.)
+- `export.export_results` receives only local results and is unchanged.
+- New `export_drive.export_drive_results` per root writes `outputs/{matched,_review}/drive/<root
+  dir>/...`, with its manifest at `outputs/.drive/<rootId>.json` (outside `matched/`). Download to
+  `.<name>.tmp-<pid>` in the dest dir, size + md5 verified, `os.replace`. Idempotent by version
+  key and dest identity. A dest not in the manifest, or changed by the user, is never
+  overwritten or removed.
+- `hardlink`/`symlink` modes fall back to copy (`mode: "copy-fallback"`) with one WARNING per run.
+- Cleanup for a root runs only when that root's listing in THIS run is complete and its old
+  manifest was readable; ADR-023 rules apply per root (files missing from Drive are kept, error
+  and not-indexed results are carried over, mass-removal guard per manifest, `--prune-exports`
+  bypasses only the guard). `match` never cleans Drive exports (no listing).
+- Cache pruning follows the same gate: `prune_drive_root(root_id, present_ids)` only after a
+  complete listing; local `prune_missing` can never see `drive:` rows.
+- A local inputs folder named `drive/`: both writers refuse files not in their own manifest; a
+  WARNING is logged only in runs that include Drive.
+- `match` without network (or without a key) exports nothing new for Drive: `report_only`,
+  WARNING.
+
+**Consequences.** Drive and local exports cannot delete each other's files. An interrupted or
+failing listing blocks deletions, never additions. Stale Drive exports can accumulate when
+listings keep failing, the same trade-off as ADR-023.
+
+**Amendment (design review 1, security).**
+- **Manifest keys are untrusted input.** An entry is used only if its key passes `_safe_rel` and
+  starts with `<bucket>/drive/<root.dir_name>/` (`dir_name` from the resolved root, never from
+  the manifest), its `file_id` is a valid id, and its types are right. The manifest's `root_id`
+  must equal the root's. Rejected entries are counted (`ignored_entries`) and never acted on. A
+  root whose dir name changed (renamed on Drive) leaves its old tree in place and exports anew.
+- `_guard` (no-symlink `lstat` walk plus a realpath-inside check) runs before every temp create,
+  rename, unlink and rmdir. rmdir is never recursive.
+- Each root's export starts by sweeping orphaned `.<name>.tmp-<pid>` files
+  (`DRIVE_TEMP_NAME_RE`) under its dirs. Sanitized names never start with `.`. Temp files are
+  created with `O_CREAT|O_EXCL|O_NOFOLLOW`.
+- Our own export with the same file id and version key is **moved** (`os.rename`, `moved`) to its
+  new key instead of re-downloaded. This covers Drive renames, new duplicate suffixes and bucket
+  changes, and needs no complete listing because no data is lost.
+- Every per-file `OSError` (including `ENAMETOOLONG`) counts as `failed` and never aborts.
+- In a Drive run with 0 local records, `export_results` is not called (no misleading "keeping N
+  previous exports" warning). Local-only runs are unchanged.
+
+## ADR-029: Name sanitizer keeps Unicode; duplicates get an id suffix on every member
+
+**Context.** Drive names may contain `/`, control characters, `.`/`..`, trailing dots, and
+duplicates in one folder; APFS is case-insensitive and limits names to 255 bytes. The user's
+folders are largely Thai.
+
+**Decision.** (DESIGN §10.2, exact steps and examples.) NFC; replace `/`, `\`, NUL, `Cc`
+controls, line/paragraph separators and bidi controls with `_`; strip trailing dots and spaces;
+a leading `.` becomes `_`; empty → `_`; cap at 200 UTF-8 bytes keeping an extension of ≤ 16 bytes.
+In one folder, names that collide after `casefold()` **all** get `__<first 8 id chars>` before the
+extension (full id if the prefixes collide). Folders and files share one namespace. Root dirs are
+`<sanitized name>__<rootId[:8]>`. Containment is proven lexically and re-checked with realpath
+and a no-symlink walk before every write.
+
+**Consequences.** Output is deterministic and independent of listing order. Suffixing every member
+(instead of all but the "first") avoids depending on Drive's unspecified order, at the cost that a
+new duplicate appearing later renames the existing file's export (handled by the normal
+move/cleanup path after a complete listing). Emoji and Thai names are preserved.
+
+**Amendment (design review 1).**
+- Unicode `Cf` (except U+200C ZWNJ and U+200D ZWJ) and `Cs` are also replaced. Emoji tag
+  sequences (subdivision flags) lose their tags; ZWJ emoji are kept.
+- The collision key is `NFC(casefold(NFC(x)))`.
+- After suffixing, the whole folder is re-checked. Colliding suffixed members escalate to the
+  full id, then to `__<id>_<n>`, until unique (a real file named `IMG_1__1AbCdEfG.jpg` keeps its
+  name). The result depends only on the set of `(id, name)`.
+- Only folders to enqueue, image candidates and reported skips are named; other skipped
+  children take no name.
+- A renamed export caused by a new duplicate is a same-version move, not a re-download
+  (ADR-028 amendment).
+
+## ADR-030: Drive settings live outside `Settings`; the API key is never a setting
+
+**Context.** `Settings` is logged at INFO on every command, and its TOML loader rejects unknown
+keys. Adding Drive fields would change every local run's log line; the key must never be logged.
+
+**Decision.** (DESIGN §13.3, §14.) A frozen `DriveSettings` (in `sources/base.py`) is loaded from
+a `[drive]` TOML table plus `--drive-*` flags by `config.load_drive_settings`; `_read_toml` pops
+the table before coercing top-level keys. It is logged only in Drive runs. The key is read by
+`sources.drive_client.load_api_key` from `PHOTOS_SEARCH_DRIVE_API_KEY`, else `.env` via
+`dotenv_values` (which never modifies `os.environ`, a stricter form of "load without overriding
+the environment"), wrapped in `SecretStr` and registered for `redact()`. A `[drive]` key whose
+name contains `key` is rejected with a specific message.
+
+**Consequences.** Local runs log and validate exactly as before. A TOML with a `[drive]` table is
+rejected by older binaries (acceptable). The key cannot leak through settings dumps.
+
+**Amendment (design review 1, security).**
+- An empty or whitespace-only env or `.env` value counts as missing.
+- `register_secret` ignores values shorter than `MIN_SECRET_LEN` (8).
+- `SecretStr.__copy__`/`__deepcopy__` return the same object; pickling raises.
+- `RedactingFilter` (in `sources/base.py`) is installed on every handler in Drive commands and
+  redacts the message, `exc_text` and `stack_info`.
+- `DriveSettings` loses the thumbnail fields (ADR-034), and `timeout_s` is capped at 20 s.
+
+## ADR-031: HTTP client policy follows the Drive documentation where it differs from the prompt
+
+**Context.** API_NOTES records nine disagreements between DRIVE_PROMPT and the official docs.
+
+**Decision.** (DESIGN §7.)
+1. Always send `pageSize=1000` (no single server default).
+2. Backoff uses Google's documented `min(2^n + U(0, 1 s), max_backoff)` rather than "full jitter";
+   `Retry-After` is honoured when present, capped at `max_backoff` (default 32 s).
+3. Rate-limit defaults from the quota-unit model: a shared token bucket at 10 requests/s
+   (burst 10), a concurrency cap of 8, and per-file download quotas handled as item errors.
+4. The error parser accepts both the legacy `errors[]` shape and `status`/`details[]` ErrorInfo;
+   undocumented reasons (`downloadQuotaExceeded`, `cannotDownloadFile`, `keyInvalid`,
+   `accessNotConfigured`, `API_KEY_SERVICE_BLOCKED`, `forbidden`) are matched by name,
+   best-effort, with status-code fallback.
+5. Blob vs Google-native is decided by `mimeType`, never by `size`.
+6. Only validated ids are interpolated into `q` (no backslash escaping).
+7. `acknowledgeAbuse` is never sent.
+8. Redirects are followed manually and never carry the key; an "offline breaker" makes all
+   later calls fail fast once a transport failure exhausts its retries.
+9. Default `timeout_s = 20` (max 25), below the pipeline's 30 s join deadline (ADR-016).
+
+**Consequences.** Retries are bounded and interruptible. Unverified behaviours are listed in
+DESIGN §17 for the Phase 7 live check.
+
+**Amendment (design review 1).**
+- Item 8's "offline breaker" is generalized into the `CircuitBreaker` of ADR-036.
+- Item 9: `timeout_s` ≤ 20 s and connect ≤ 5 s, so one blocking step is at most 25 s
+  (`MAX_BLOCKING_S`), below the 30 s join deadline. Every request is streamed with a per-request
+  wall deadline. DNS resolution is not bounded by httpx (documented in DESIGN §7.6).
+- The key is added per request by `_api_get` only after `httpx.URL` host and scheme checks, never
+  as a client default header.
+- Redirect hops use a separate path: https only, `*.googleusercontent.com` only, relative
+  `Location` resolved against the response URL, and never the key or resource-key headers.
+- `verify=True` and `trust_env=False` (environment proxies and CA overrides are ignored).
+
+## ADR-032: CLI semantics for `--drive`
+
+**Context.** DRIVE_PROMPT §5b leaves open whether `--drive` without `--inputs` still scans local
+inputs, and how `match` finds Drive items offline.
+
+**Decision.** (DESIGN §5, §13.)
+- `run/scan --drive URL` still scan local inputs as today (default behaviour must not change
+  silently). If `inputs` was not set explicitly and the default folder does not exist, the run
+  is Drive-only with an INFO line; an explicit missing `--inputs` stays fatal.
+- `match` includes Drive roots only with `--drive URL`; the listing comes from the cache (the
+  root's last listing), with no network except optional export downloads. Without `--drive`,
+  `match` is today's local `match`.
+- Root-level failures (missing/invalid key, root not found or not public, invalid URL) are fatal
+  (exit 1) before anything is written. Incomplete listings and per-file failures exit 0 with
+  warnings. `drive ls` exits 2 when the listing is incomplete.
+- New `drive ls URL` (read-only), `--drive-concurrency`, `--drive-max-files`, `--drive-max-depth`,
+  `--drive-thumbnails`, `--drive-timeout`. Existing options and help texts are untouched.
+- `doctor` adds a Drive section (key configured yes/no and source; one `files.get` probe that
+  expects 404); it never changes doctor's exit code and is offline tolerant.
+
+**Consequences.** A user who adds `--drive` keeps their local results in the same run. Scripts
+see the existing exit codes.
+
+**Amendment (design review 1).**
+- `run`/`scan` exit 1 (after writing reports and local exports) when the circuit breaker opened
+  during indexing (ADR-036). `match` stays exit 0 when Drive exports become report-only.
+- `--drive-thumbnails` is not added in Phase 3 (ADR-034).
+- `--drive-timeout` accepts 0.5–20 s.
+- `DriveError` and `DriveUrlError` join `cli._fatal_types`.
+- `RedactingFilter` is installed on all handlers in Drive commands only.
+
+## ADR-033: Traversal rules and the definition of a complete listing
+
+**Context.** DRIVE_PROMPT §2 rule 2 and §5b traversal requirements; API_NOTES checklist 5–13.
+
+**Decision.** (DESIGN §9.) Breadth-first from the root with a visited set of folder ids, a file-id
+dedupe, `max_depth` (default 100) and `max_files` (default unlimited). Each folder is fully paged
+before its children are named and yielded; children are sorted by (NFC casefold name, id). An
+image candidate is a downloadable blob whose name passes `is_image_file` **or** whose MIME type
+is a supported image type (Drive may label HEIC as `application/octet-stream`). Dot names are
+skipped (parity with local discovery). Skips carry a `SkipReason`. A listing is complete only if
+every page of every folder succeeded, no page had `incompleteSearch`, nothing was truncated by
+depth or file limits, no shortcut target lookup failed, and the iterator was not interrupted.
+
+**Consequences.** Strictness blocks cleanup for folders with a permanently dangling shortcut
+(safe; revisit after the live check). Results are deterministic for an unchanged folder.
+
+## ADR-034: Thumbnail analysis is experimental and off by default
+
+**Context.** DRIVE_PROMPT §5b asks for a `--drive-thumbnails` design, adopted only if Phase 6 shows
+equal decisions and a large speed-up. API_NOTES: `thumbnailLink` is short-lived, `=sN` sizing is
+undocumented.
+
+**Decision.** `DriveSettings.thumbnails = False`. When enabled, analysis fetches the thumbnail
+(`fetch_thumbnail`, no API key, host allow-list), passes `orig_size` from `imageMediaMetadata` so
+boxes and `min_face_px` stay in original pixels, and uses a distinct version key
+(`...|thumb:s<N>`) so thumbnail rows never pass for full-size rows. Missing metadata or a failed
+thumbnail falls back to the full download. Exports always use the original.
+
+**Consequences.** No effect unless enabled. Switching the mode re-analyses affected files once.
+
+**Amendment (design review 1): not part of the frozen interfaces.** To avoid over-engineering,
+none of the following exist in Phase 3:
+- `DriveSettings.thumbnails`/`thumbnail_size`;
+- the `--drive-thumbnails` flag;
+- `fetch_thumbnail`;
+- `FetchedBlob.orig_size` and `decode_bytes(orig_size=)`;
+- `thumbnail_version_key`;
+- the `DriveItem`/`DriveFileMeta` thumbnail and `imageMediaMetadata` fields;
+- `thumbnailLink`/`imageMediaMetadata` in `LIST_FIELDS`.
+
+The design above moves to DESIGN §16.1 as Phase 6 experiment 11. Trying it requires a new ADR
+that adds those interfaces, with the thumbnail download also capped by `max_file_bytes`.
+
+## ADR-035: One analysis per Drive file across roots; reports and exports per root
+
+**Context.** Two `--drive` links can overlap (a folder and its subfolder, or a shortcut to the same
+file), so the same file id can appear in several roots.
+
+**Decision.** Cache rows are keyed by `drive:<id>` only, so a file is indexed once (the Drive
+`index_records` call receives records deduplicated by `source_id`, first root wins for the fetch).
+Matching, report rows and exports keep one record per (root, item), each with its own `rel_path`
+under its root dir. `prune_drive_root` deletes an image row only when no root still lists the
+file. Within one root, a file reached twice is a `duplicate` skip.
+
+**Consequences.** Overlapping roots cost one download per file for analysis and one per export
+location. `load_face_matrix` must accept duplicate `abs_path`s (it does; tested).
+
+**Amendment (design review 1).** "First root" means the first in ascending `root_id` order
+(ADR-037), not flag order. The owning source records the fetch failure. The CLI merges
+`fetch_failures` of all sources by `source_id` (disjoint by construction), and every root's row of
+that file uses the merged entry.
+
+## ADR-036: A shared circuit breaker for run-scope Drive errors
+
+**Context.** Design review 1. An invalid key, a disabled API, the daily limit, persistent rate
+limiting, or losing the network in the middle of indexing would otherwise become thousands of
+identical per-file failures, each with full retries, or a `PipelineError` that writes no reports.
+
+**Decision.** (DESIGN §7.7.)
+- One `CircuitBreaker` per `DriveClient`, shared by every root and by the index and export
+  phases. RUN scope covers `missing_key`, `invalid_key`, `api_not_enabled`, `key_restricted`,
+  `daily_limit`, and, after retries, `rate_limited` and `network`.
+- The client trips the breaker right before raising the first RUN-scope error. Every later call
+  raises `DriveCircuitOpen` without touching the network. The breaker never closes within a
+  command.
+- **Discovery**: RUN-scope errors abort the command (exit 1) before anything is written.
+- **Indexing**: the fetch adapter turns `DriveCircuitOpen` into `FetchError(suppressed=True)`
+  (DEBUG, not cached). The opening error is logged once as a WARNING, plus an ERROR summary from
+  the CLI. Matching, reports and local exports still run, and `run`/`scan` then exit 1.
+- **Export**: the remaining downloads become `report_only`, with one WARNING per root.
+- Report rows of files not downloaded carry the breaker's reason in `error_reason`.
+
+**Consequences.** A systemic failure costs one retry sequence, not one per file. Users still get
+reports for everything already cached. The scripted exit code signals the problem. A transient
+blip that exhausted `max_attempts` stops the remaining downloads of this run; the next run retries
+them.
+
+## ADR-037: All roots are resolved before any source is built; root dirs are assigned as a set
+
+**Context.** Design review 1: root-dir names were computed inside each source, so two roots
+whose dir names collide had no resolution, and any fix based on flag order would make paths
+depend on argument order.
+
+**Decision.** (DESIGN §4.2, §5.1, §10.1.)
+1. The CLI first calls `resolve_link(client, link)` for every `--drive` link (a shortcut root
+   resolves to its target; the link id is kept in `DriveRoot.link_id` / `drive_roots.link_ids`).
+2. It dedupes the roots by resolved id.
+3. It computes `assign_root_dirs([(root_id, name), ...])`: normally `<sanitized
+   name>__<id[:8]>`, and `__<full id>` for every member of a colliding group, re-checked until
+   unique. The result depends only on the set.
+4. It constructs `DriveSource(link, client, settings, *, root_meta, dir_name, cancel)`.
+5. Sources are processed in ascending `root_id` order.
+
+`DriveSourceProtocol` has no `resolve_root`; `root` is available at construction.
+
+**Consequences.** Paths do not depend on flag order. A root's dir name can change only if a
+colliding root is added to or removed from the command (practically never); the old tree is
+then kept, never deleted (ADR-028 amendment).

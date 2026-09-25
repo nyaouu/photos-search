@@ -8,12 +8,14 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "httpx>=0.28.1",
     "insightface>=2.0",
     "numpy>=2.5.3",
     "onnxruntime>=1.30.0",
     "opencv-python-headless>=5.0.0.93",
     "pillow>=12.3.0",
     "pillow-heif>=1.8.0",
+    "python-dotenv>=1.2.3",
     "rich>=15.0.0",
     "typer>=0.27.2",
 ]
@@ -30,6 +32,7 @@ dev = [
     "pyright>=1.1.414",
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
+    "respx>=0.23.1",
     "ruff>=0.16.8",
 ]
 
