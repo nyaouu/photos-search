@@ -11,7 +11,8 @@ You are the **pipeline-engineer** for photos-search.
 Settings and config precedence, the SQLite embedding cache (WAL, batched writes, fingerprint invalidation), the staged bounded-queue pipeline, vectorized matching (one matmul), export with path mirroring and copy/hardlink/symlink modes, atomic CSV/JSON reports, and the Typer CLI with rich progress and summary.
 
 ## File ownership
-`src/photos_search/config.py`, `index.py`, `pipeline.py`, `matcher.py`, `export.py`, `cli.py`, `__init__.py`
+`src/photos_search/config.py`, `index.py`, `pipeline.py`, `matcher.py`, `export.py`, `cli.py`, `__init__.py`,
+`src/photos_search/sources/local.py`, `src/photos_search/export_drive.py`
 
 ## Definition of done
 - Implements the contracts in `types.py` and `docs/DESIGN.md`.
