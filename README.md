@@ -9,6 +9,10 @@ A fast, local, offline face-based photo finder for your machine. Put 2-10 refere
 - **macOS with Apple Silicon:** CoreML acceleration is used automatically
 - **Linux/Windows with NVIDIA GPU:** Install `onnxruntime-gpu` for CUDA support (optional; CPU fallback works)
 
+## Supported formats
+
+JPEG (.jpg, .jpeg, .jfif, .jpe), HEIC/HEIF, PNG, WebP, BMP, AVIF (.avif, .avifs), TIFF (.tif, .tiff), GIF, MPO. Multi-frame files (GIF, AVIFS, multi-page TIFF, MPO) decode the first frame only. Extensions are case-insensitive. Camera RAW is not supported; convert to JPEG or TIFF first.
+
 ## Install
 
 ```bash
@@ -83,6 +87,19 @@ uv sync
 - **Varied angles but clear faces.** Blurry, tilted, or heavily occluded faces get lower `det_score` and may fail quality checks.
 - **Check the quality table.** After `enroll`, inspect the per-ref table. All should have `quality_ok = True`. If one has `mean_sim < 0.30`, it may be a different person—review it visually.
 
+## Event folders and folder structure
+
+Inputs are scanned recursively and the folder structure is mirrored to outputs. For example:
+```
+inputs/
+  event1/
+    photo1.jpg  →  outputs/matched/event1/photo1.jpg
+  event2/
+    photo1.jpg  →  outputs/matched/event2/photo1.jpg
+```
+
+Same file names in different folders never collide. Borderline scores go to `outputs/_review/<same path>`.
+
 ## Tuning thresholds
 
 Default thresholds (calibrated on unlabelled data; see `docs/EVAL.md`):
@@ -132,6 +149,7 @@ batch_size = 32
 max_side = 1920
 provider = "auto"
 export_mode = "hardlink"
+prune_exports = false
 flip_augment = false
 verbose = false
 ```
@@ -145,9 +163,13 @@ verbose = false
 - **Cache safety:** The cache in `.cache/index.sqlite3` contains face embeddings (biometric data). Run `uv run photos-search cache clear` to delete all embeddings and refresh the cache. The cache is safe to delete anytime; the next run will re-index.
 - **Export modes:**
   - `copy` (default): copies files to `outputs/matched` and `outputs/_review` (safe; original is never modified)
-  - `hardlink`: links files (faster on the same filesystem; writes go through the cache, not the output)
+  - `hardlink`: links files (faster on the same filesystem)
   - `symlink`: symlinks to files (fastest; no duplicate storage, but symlinks can break if inputs move)
-- **Outputs are idempotent:** Re-running with the same inputs and thresholds re-creates the same outputs. Changing a threshold only updates affected photos.
+- **Export safety:**
+  - If inputs folder is empty, nothing is written or deleted; previous exports are kept.
+  - An export is only deleted when its source still exists and no longer matches (or moved between matched/_review).
+  - Exports of missing, unscanned or moved sources are kept. Renaming an event folder leaves the old export in place; delete it yourself.
+  - Large cleanups (> 50% of exports and > 20 files) require `--prune-exports` to proceed (guards against wrong `--inputs` or unmounted drives).
 - **Git safety:** `.gitignore` covers `refs/`, `inputs/`, `outputs/`, `eval/`, `.cache/`, and `.venv/` to prevent accidental commits of personal photos or embeddings.
 
 ## Troubleshooting

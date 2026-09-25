@@ -401,7 +401,9 @@ Blobs:
   `str(inputs_root) + os.sep` and is not among the scanned records. Refs are handled the same way:
   `get_gallery` calls `prune_missing(refs_root, ref_records)`, which also prunes the `refs` table.
   Prefix matching uses `substr(abs_path, 1, length(?)) = ?`, not `LIKE`, so `%` and `_` in paths are
-  safe. `match` does not prune; it is read-only apart from reports and exports.
+  safe. `match` does not prune; it is read-only apart from reports and exports. Exception: when
+  the inputs scan finds 0 images, `run` stops before any pruning (§6.3.1 (e), ADR-023); `scan`
+  still prunes.
 - **`cache clear`**: deletes every row in `images`, `faces` and `refs` under all fingerprints,
   keeps `meta`, and runs `VACUUM`.
 - **Cached errors**: an `error` row is fresh, so a corrupt file is not re-decoded on every run.
@@ -602,7 +604,9 @@ outputs/
 ```
 
 `rel_path` is mirrored exactly (POSIX → native), so duplicate file names in different subfolders
-never collide.
+never collide. The full relative path is kept, including every event folder: for example
+`inputs/event1/photo1.jpg` → `outputs/matched/event1/photo1.jpg`. The owner confirmed this layout
+after considering and rejecting exporting directly under `outputs/`.
 
 ### 6.2 Modes and idempotency
 
@@ -621,18 +625,75 @@ atomically. Sources in `inputs/` are only ever read.
 
 ```json
 {"version": 1,
- "entries": {"matched/2024/a.jpg": {"src": "/abs/inputs/2024/a.jpg", "mode": "copy"}}}
+ "entries": {"matched/2024/a.jpg": {"src": "/abs/inputs/2024/a.jpg", "mode": "copy",
+                                    "size": 123456, "mtime_ns": 1700000000000000000,
+                                    "ino": 987654}}}
 ```
 
-Keys are POSIX paths relative to `outputs/`, sorted. On every export:
+Keys are POSIX paths relative to `outputs/`, sorted. Each entry records the identity of the export
+as created (ADR-023 amendment): `size` and `mtime_ns` from `lstat`, plus `ino` (copy, hardlink) or
+`target` (the `readlink` value, symlink). Old manifests without these fields remain valid: such an
+entry is trusted as before and gains the fields the next time its dest is created or verified.
 
-1. Build `desired` = {dest → src} from this run's `match` and `review` results.
+**Identity rules** (apply to every step below):
+- **Source identity.** "Source exists" and "source was scanned" are decided by file identity
+  `(st_dev, st_ino)` (via `os.stat`, following links), not by path string equality. `scanned` is a
+  set of identities. This is robust to Unicode NFC/NFD differences, APFS case-insensitivity and
+  `--inputs` being given through a symlink alias. A path comparison is used only as a fallback when
+  `stat` fails.
+- **Dest identity.** Before replacing or removing a manifest-tracked dest, its current `lstat`
+  (and `readlink` for symlinks) is compared with the recorded fields. If it no longer matches
+  (the user edited, replaced or re-created the file), the dest is treated as **user-owned**: it is
+  never replaced or removed, a WARNING is logged, it is counted in `ExportStats.failed`, and its
+  entry is dropped from the manifest.
+- **Dest gone.** A manifest entry whose dest no longer exists (for example the owner deleted it) is
+  dropped from the manifest and is not counted as kept.
+- **Case aliases.** Stale-key removal skips any dest that is the same file (`samefile`) as a
+  desired dest, so on a case-insensitive volume `matched/A.jpg` and `matched/a.jpg` never delete
+  each other. `export_results` is never called with zero
+results: when the scan finds 0 images, `run` and `match` stop before export (§6.3.1 (e)). As a
+backstop, `export_results([])` itself logs a WARNING and returns all-zero stats without reading or
+writing the manifest. Otherwise, on every export (ADR-023):
+
+1. Build `desired` = {dest → src} from this run's `match` and `review` results, and `scanned` =
+   the absolute source paths of **all** this run's results (any status).
 2. Create or verify every desired entry (§6.2).
-3. For each manifest entry that is not in `desired` (because the status changed, the input was
-   deleted, or a threshold changed): delete the file if it still exists **and** is a file or link
-   this tool made (it is in the manifest). Then remove parent directories that became empty,
+3. Classify each manifest entry that is not in `desired` (and was not re-recorded in step 2):
+   - Key not under `matched/` or `_review/`, or unsafe: ignored (dropped from the manifest, file
+     untouched).
+   - Dest no longer exists: dropped from the manifest (nothing to do on disk).
+   - Dest exists but no longer matches its recorded identity: user-owned, dropped from the
+     manifest, file untouched, WARNING, counted in `failed`.
+   - **Source file missing** (`stat(src)` fails): **kept**. The file stays on disk and the
+     entry stays in the manifest, counted in `ExportStats.kept_missing` (one WARNING with the
+     count). The export may be the only remaining copy of that photo.
+   - **Source exists but its identity is not in `scanned`** (for example it now lives outside `--inputs`, or a
+     different `--inputs` was given): **kept**, entry carried over, counted in
+     `kept_unscanned` (INFO).
+   - Source scanned but "not indexed" (§6.3.1 (c)): kept, entry carried over (not counted).
+   - Otherwise (source exists, was scanned, and now belongs in no bucket or a different one):
+     a removal candidate.
+4. **Mass-removal guard.** If the candidates number more than 20 **and** more than 50 % of the old
+   manifest's entries, and `settings.prune_exports` is false, nothing is removed: all candidates
+   stay on disk and in the manifest, their count goes to `ExportStats.cleanup_skipped`, and a
+   WARNING suggests `--prune-exports`. With `prune_exports` true the guard is bypassed.
+5. Remove each remaining candidate if it still exists, is a file or link this tool made (it is in
+   the manifest and still matches its recorded identity), **and** is not the same file as any
+   desired dest (case alias), counted in `removed`. Then remove parent directories that became empty,
    stopping at `matched/` or `_review/`.
-4. Write the new manifest atomically.
+6. Write the new manifest atomically.
+
+`--prune-exports` (or `prune_exports = true`) overrides **only** the mass-removal guard (step 4).
+It never removes exports whose source is missing or was not scanned (step 3); those are only ever
+deleted by the owner. Consequence: renaming an event folder (for example `inputs/trip` →
+`inputs/trip-2024`) exports the photos under the new path, while the old `matched/trip/...`
+copies are kept as `kept_missing` until the owner deletes the old folder by hand. After that
+deletion the next export drops those entries (dest gone, see identity rules above), so the
+manifest and the `kept_missing` count no longer include them.
+
+Kept entries remain in the manifest, so a kept file is still tool-owned: it may be replaced if
+the same dest becomes desired again, and it becomes a removal candidate (step 3) if its source
+reappears, is scanned, and no longer qualifies.
 
 The manifest is written in a `finally` block, so it is saved even when export is interrupted
 (Ctrl+C) or fails midway. It records every file created so far, so every tool-created file on disk
@@ -655,7 +716,9 @@ a fresh manifest is written.
   - This applies to a dest path that already exists but is not in the manifest (user-made or
     unknown origin).
   - Such a path is skipped, logged at WARNING, and counted in `ExportStats.failed`.
-  - Only manifest-tracked dests may be replaced or removed.
+  - Only manifest-tracked dests that still match their recorded identity (§6.3) may be replaced
+    or removed; a tracked dest that no longer matches is handled the same way as a pre-existing
+    file.
 - **(c) "Not indexed" results do not trigger cleanup.**
   - A result whose status is `error` with the "not indexed" message (§4.2) never removes that
     input's existing export.
@@ -666,6 +729,18 @@ a fresh manifest is written.
   - Otherwise the entry is skipped and counted as failed, and empty-dir pruning stops there.
   - This stops a symlink planted inside `outputs/` from redirecting writes into `inputs/`, `refs/`
     or anywhere else.
+- **(e) An empty scan writes nothing (ADR-023).**
+  - When the inputs scan finds 0 images, `run` and `match` stop right after the scan. They log a
+    WARNING (`no images found under <inputs>; keeping N previous exports (stale cleanup
+    skipped)`), print `nothing written: previous reports and exports kept` and an empty summary,
+    and exit 0.
+  - Previous reports, the manifest and every export are left untouched.
+  - `run` does not create model sessions and does not prune the cache (neither `refs` nor
+    `images` rows), so a temporarily missing or unmounted inputs folder costs nothing.
+  - `match` has already loaded the gallery at that point, so a refs change still exits 1 (§6.5).
+  - This supersedes the earlier rule that an empty inputs folder writes empty reports.
+- **(f) Exports of missing or unscanned sources are never deleted (ADR-023).** See §6.3 step 3.
+- **(g) Mass-removal guard (ADR-023).** See §6.3 step 4.
 
 ### 6.4 Reports
 
@@ -782,10 +857,10 @@ Output:
 
 | Command | Does | Creates ORT sessions |
 |---|---|---|
-| `run` | (Fully cached: no engine, ADR-020.) Otherwise: engine → enroll (only refs that are not fresh) → scan + prune + index (incremental) → `load_face_matrix` → match → export → reports → summary | yes, unless fully cached |
+| `run` | Scan inputs; 0 images → stop, write nothing (§6.3.1 (e)). (Fully cached: no engine, ADR-020.) Otherwise: engine → enroll (only refs that are not fresh) → scan + prune + index (incremental) → `load_face_matrix` → match → export → reports → summary | yes, unless fully cached |
 | `enroll` | Enroll the refs that are not fresh, then print the quality table and the pairwise matrix. Exits 1 if there are 0 usable refs. | yes (always; it is the explicit validation command) |
 | `scan` | Scan + prune + index inputs only | yes |
-| `match` | Scan (stat only) → `load_face_matrix` → match → export → reports. Fails if refs changed (§6.5). | **never** |
+| `match` | Load the gallery → scan (stat only; 0 images → stop, write nothing, §6.3.1 (e)) → `load_face_matrix` → match → export → reports. Fails if refs changed (§6.5). | **never** |
 | `evaluate --positives PATH --negatives PATH [--json PATH]` | §4.4. Prints the sweep table and the recommendation. | yes |
 | `bench [--limit N] [--repeat K] [--warm]` | Details below. | yes |
 | `doctor` | Environment report, details below. Exits 1 if models are missing or no session can be created. | yes (to verify session creation) |
@@ -832,6 +907,11 @@ Additional flags:
 - `--det-size INT`
 - `--det-thresh FLOAT`
 - `--flip-augment/--no-flip-augment`
+- `--prune-exports` (`run` and `match` only; Settings field `prune_exports`, toml
+  `prune_exports = true`, default false). Bypasses only the mass-removal guard of stale cleanup
+  (§6.3 step 4, ADR-023); exports whose source is missing or unscanned are still kept. It is a
+  plain flag with no `--no-` form: absent means "not given", so it cannot turn off a toml
+  `prune_exports = true`.
 
 Unset flags are `None` in the command and are not passed as overrides.
 
@@ -884,6 +964,8 @@ backstop for direct construction.
   - elapsed seconds
   - images/sec (processed images only)
   - cache hit rate (`n_cached / n_total`)
+  - export counts; plus, only when non-zero, `kept (source missing)`, `kept (source not
+    scanned)` and `cleanup skipped (use --prune-exports)`
 - `--verbose` sets logging to DEBUG and shows tracebacks.
 - Every run also logs to `<cache_dir>/logs/run-<YYYYmmdd-HHMMSS>-<pid>.log` at INFO.
 
@@ -926,6 +1008,7 @@ class Settings:
     export_mode: str = "copy"
     flip_augment: bool = False
     verbose: bool = False
+    prune_exports: bool = False  # bypass the stale-cleanup mass-removal guard (ADR-023)
 
     def __post_init__(self) -> None:
         """Validate scalar fields and raise ConfigError. Rules:
@@ -962,7 +1045,12 @@ def settings_to_dict(settings: Settings) -> dict[str, Any]:
 ### 9.2 `imageio.py` (vision-engineer)
 
 ```python
-IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif"})
+IMAGE_EXTENSIONS: frozenset[str] = frozenset({
+    ".jpg", ".jpeg", ".jfif", ".jpe", ".mpo",   # JPEG family (MPO = multi-picture JPEG)
+    ".png", ".webp", ".bmp",
+    ".heic", ".heif",                           # pillow-heif
+    ".avif", ".avifs", ".tif", ".tiff", ".gif", # Pillow built-in (ADR-022)
+})
 MAX_IMAGE_PIXELS: int = 300_000_000     # larger → DecodeFailure("image too large: …")
 
 def is_image_file(name: str) -> bool:
@@ -982,10 +1070,18 @@ def scan_images(root: Path) -> list[ImageRecord]:
 
 def decode_image(record: ImageRecord, max_side: int) -> DecodeResult:
     """Never raises (except KeyboardInterrupt). Steps:
-    1. Open with PIL (pillow_heif is registered at import).
-    2. For JPEG, Image.draft('RGB', target) so the long side stays >= max_side.
+    1. Open with PIL (pillow_heif is registered at import). The format is detected from the
+       content, not the extension. Multi-frame formats (GIF, AVIFS, multi-page TIFF, MPO) are
+       seek(0)'d before the size guard: frame 0 only, other frames are never loaded.
+    2. Draft fast path, Image.draft(mode, target) so the long side stays >= max_side, when
+       the content is JPEG (any suffix, incl. .jfif/.jpe) or MPO. Exception (ADR-022): an
+       MPO-structured file with a .jpg/.jpeg suffix (phone JPEGs with gain maps) keeps the
+       full decode it had before, so cached output is unchanged.
     3. ImageOps.exif_transpose (all 8 orientations).
-    4. Convert to RGB. Handles L, LA, P, RGBA (composited on white), CMYK, I;16.
+    4. Convert to RGB. Handles L, LA, P, RGBA (alpha composited on white), CMYK, I;16,
+       LAB (ImageCms LAB -> sRGB), F (float TIFF, scaled by its finite value range), and
+       GIF keyed transparency (info['transparency'] on P/L/RGB, composited on white).
+       Embedded colour profiles are ignored.
     5. Resize with LANCZOS / INTER_AREA so the long side is <= max_side.
     6. np.ascontiguousarray BGR uint8.
     orig_width / orig_height are the ORIENTED full-resolution size, before draft.
@@ -1282,15 +1378,24 @@ MANIFEST_NAME = ".manifest.json"
 @dataclass(frozen=True, slots=True)
 class ExportStats:
     created: int; skipped: int; replaced: int; removed: int; failed: int
+    kept_missing: int = 0      # stale exports kept: source file no longer exists (ADR-023)
+    kept_unscanned: int = 0    # stale exports kept: source exists but was not scanned
+    cleanup_skipped: int = 0   # removals withheld by the mass-removal guard
+
+MASS_REMOVAL_FRACTION = 0.5
+MASS_REMOVAL_MIN_FILES = 20
 
 def dest_for(result: ImageResult, outputs: Path) -> Path | None:
     """outputs/matched/<rel> for MATCH, outputs/_review/<rel> for REVIEW, else None."""
 
 def export_results(
-    results: Sequence[ImageResult], outputs: Path, *, mode: str
+    results: Sequence[ImageResult], outputs: Path, *, mode: str, prune: bool = False
 ) -> ExportStats:
     """§6.2 + §6.3. Per-file export failures are logged and counted, never raised.
-    Raises OSError only if outputs itself is not writable (fatal)."""
+    Empty results: WARNING, touch nothing, return zero stats. prune bypasses only the
+    mass-removal guard. Raises OSError only if outputs itself is not writable (fatal)."""
+
+def read_manifest_count(outputs: Path) -> int: ...  # 0 if missing or unreadable
 
 def write_reports(
     results: Sequence[ImageResult],
@@ -1337,7 +1442,8 @@ def match_and_export(
     settings: Settings, index: IndexProtocol, gallery: Gallery, records: Sequence[ImageRecord]
 ) -> list[ImageResult]:
     """THE single match path (§4.1): load_face_matrix → match_images → write_reports →
-    export_results. Used by both run and match."""
+    export_results. Used by both run and match. With empty `records` it writes nothing
+    (no reports, no manifest, no exports) and returns [], consistent with the CLI (§6.3.1 (e))."""
 
 # __init__.py
 def main() -> None:
@@ -1349,7 +1455,7 @@ Order of work in `run` (revised by ADR-020):
 1. `load_settings`
 2. `setup_logging`
 3. `resolve_fingerprint(settings)` (no sessions)
-4. Scan refs and inputs.
+4. Scan inputs. If 0 images: stop here and write nothing (§6.3.1 (e), ADR-023). Then scan refs.
 5. **Fast path.** If a cache exists and every ref (`load_refs`) and every input (`split_fresh`) is
    fresh under that fingerprint:
    - skip engine creation;

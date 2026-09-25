@@ -278,6 +278,14 @@ def save_image(
             ".bmp": "BMP",
             ".heic": "HEIF",
             ".heif": "HEIF",
+            ".avif": "AVIF",
+            ".avifs": "AVIF",
+            ".tif": "TIFF",
+            ".tiff": "TIFF",
+            ".gif": "GIF",
+            ".jfif": "JPEG",
+            ".jpe": "JPEG",
+            ".mpo": "MPO",
         }[path.suffix.lower()]
     kwargs: dict[str, Any] = {}
     if fmt == "HEIF":
@@ -285,8 +293,11 @@ def save_image(
 
         pillow_heif.register_heif_opener()
         kwargs["quality"] = 95
-    if fmt == "JPEG":
+    if fmt in ("JPEG", "AVIF"):
         kwargs["quality"] = 95
+    if fmt == "MPO":
+        # A single-frame MPO reopens as plain JPEG; a second (identical) frame keeps it an MPO.
+        kwargs.update(quality=95, save_all=True, append_images=[img.copy()])
     if fmt == "WEBP":
         kwargs["lossless"] = True
     if orientation is not None:

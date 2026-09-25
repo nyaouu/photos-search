@@ -352,9 +352,27 @@ def test_prune_missing_special_chars(idx: FaceIndex, tmp_path: Path) -> None:
     root = (tmp_path / "in_%dir").absolute()
     a = rec(root, "a_1%.jpg")
     other = rec((tmp_path / "inXa%dir").absolute(), "b.jpg")
-    idx.put_many([item(a), item(other)])
-    assert idx.prune_missing(root, []) == 1
-    assert idx.split_fresh([a, other]) == ([other], [a])
+    keep = rec(root, "keep.jpg")
+    idx.put_many([item(a), item(other), item(keep)])
+    # A naive LIKE 'in_%dir%' prefix would also match 'inXa%dir' and prune `other`.
+    assert idx.prune_missing(root, [keep]) == 1
+    assert idx.split_fresh([a, other, keep]) == ([other, keep], [a])
+
+
+def test_prune_missing_empty_present_is_noop(
+    idx: FaceIndex, root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    a, b = rec(root, "a.jpg"), rec(root, "sub/b.jpg")
+    idx.put_many([item(a, [face(1)]), item(b)])
+    refs_root = root / "refs"
+    ref = make_ref(refs_root, "me.jpg", 3)
+    idx.put_refs([ref])
+    with caplog.at_level("WARNING"):
+        assert idx.prune_missing(root, []) == 0
+        assert idx.prune_missing(refs_root, []) == 0
+    assert "cache prune skipped" in caplog.text
+    assert idx.split_fresh([a, b]) == ([a, b], [])
+    assert idx.load_refs([ref.record])[0] is not None
 
 
 def test_prune_missing_refs(idx: FaceIndex, tmp_path: Path) -> None:

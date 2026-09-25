@@ -268,18 +268,36 @@ def test_dangling_symlink_decode_is_failure(tmp_path: Path) -> None:
 # --- 13. empty inputs ---------------------------------------------------------------------------
 
 
-def test_empty_inputs_run(cli_project: CliProject) -> None:
+def test_empty_inputs_run(cli_project: CliProject, monkeypatch: pytest.MonkeyPatch) -> None:
+    import photos_search.cli as cli_mod
+
     _owner_ref(cli_project)
+    src = _input(cli_project, "x.png")
+    first = _run()
+    assert first.exit_code == 0, _out(first)
+    outs = cli_project.outputs
+    before = {
+        p.relative_to(outs).as_posix(): p.read_bytes() for p in outs.rglob("*") if p.is_file()
+    }
+    assert {"report.csv", "report.json", ".manifest.json", "matched/x.png"} <= set(before)
+    cache_before = cli_project.cache_db.read_bytes()
+
+    src.unlink()  # inputs/ is now empty
+
+    def no_engine(settings: object) -> None:
+        raise AssertionError("an engine must not be constructed when inputs/ is empty")
+
+    monkeypatch.setattr(cli_mod, "_make_engine", no_engine)
     result = _run()
-    out = _out(result)
+    out = _flat(_out(result))
     assert result.exit_code == 0, out
-    assert "no images found" in out.lower()
     assert "Traceback" not in out
-    csv_text = (cli_project.outputs / "report.csv").read_text(encoding="utf-8")
-    assert csv_text == "path,status,best_score,n_faces,best_bbox,error\n"
-    data = _json(cli_project.outputs)
-    assert data["results"] == []
-    assert data["summary"]["total"] == 0
+    assert "no images found under" in out
+    assert "keeping 1 previous exports (stale cleanup skipped)" in out
+    assert "nothing written: previous reports and exports kept" in out
+    after = {p.relative_to(outs).as_posix(): p.read_bytes() for p in outs.rglob("*") if p.is_file()}
+    assert after == before  # reports, manifest and exports byte-identical
+    assert cli_project.cache_db.read_bytes() == cache_before  # cache not pruned
 
 
 # --- 14. refs ----------------------------------------------------------------------------------

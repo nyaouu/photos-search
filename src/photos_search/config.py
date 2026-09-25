@@ -21,7 +21,7 @@ CONFIG_FILENAME = "photos-search.toml"
 _PATH_FIELDS: tuple[str, ...] = ("refs", "inputs", "outputs", "cache_dir")
 _INT_FIELDS: tuple[str, ...] = ("min_face_px", "det_size", "max_side", "batch_size", "workers")
 _FLOAT_FIELDS: tuple[str, ...] = ("threshold", "review_threshold", "det_thresh")
-_BOOL_FIELDS: tuple[str, ...] = ("flip_augment", "verbose")
+_BOOL_FIELDS: tuple[str, ...] = ("flip_augment", "verbose", "prune_exports")
 _STR_FIELDS: tuple[str, ...] = ("provider", "export_mode")
 
 
@@ -54,6 +54,8 @@ class Settings:
     export_mode: str = "copy"
     flip_augment: bool = False
     verbose: bool = False
+    prune_exports: bool = False
+    """Allow a stale cleanup that the mass-removal guard would otherwise skip (§6.3)."""
 
     def __post_init__(self) -> None:
         """Validate scalar fields (paths are resolved and checked by ``load_settings``)."""

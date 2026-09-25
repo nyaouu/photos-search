@@ -1,5 +1,10 @@
 """Image discovery and decoding (DESIGN §9.2).
 
+Supported extensions (case-insensitive): JPEG (``.jpg .jpeg .jfif .jpe``), MPO (``.mpo``), PNG,
+WebP, BMP, HEIC/HEIF (pillow-heif), AVIF/AVIFS, TIFF (``.tif .tiff``) and GIF. Formats are detected
+from the file content, not the extension. Multi-frame files (GIF, AVIFS, multi-page TIFF, MPO)
+always decode frame 0 only; other frames are never loaded.
+
 ``decode_image`` never raises for a bad file: it returns a ``DecodeFailure``. Any change to the
 decoded output (orientation, draft policy, resize filter, colour conversion) requires bumping
 ``engine.PIPELINE_VERSION``.
@@ -11,12 +16,13 @@ import logging
 import os
 import threading
 from collections.abc import Iterator
+from functools import cache
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pillow_heif
-from PIL import Image, ImageOps
+from PIL import Image, ImageCms, ImageOps
 
 from photos_search.types import DecodedImage, DecodeFailure, DecodeResult, ImageRecord, UInt8Array
 
@@ -33,7 +39,24 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS: frozenset[str] = frozenset(
-    {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif"}
+    {
+        # JPEG and its variants, plus multi-picture JPEG (MPO).
+        ".jpg",
+        ".jpeg",
+        ".jfif",
+        ".jpe",
+        ".mpo",
+        ".png",
+        ".webp",
+        ".bmp",
+        ".heic",
+        ".heif",
+        ".avif",
+        ".avifs",
+        ".tif",
+        ".tiff",
+        ".gif",
+    }
 )
 MAX_IMAGE_PIXELS: int = 300_000_000
 """Images with more pixels are rejected with ``DecodeFailure("image too large: ...")``."""
@@ -49,6 +72,14 @@ Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 pillow_heif.register_heif_opener()
 
 _EXIF_ORIENTATION = 0x0112
+
+_MULTI_FRAME_FORMATS = frozenset({"GIF", "TIFF", "MPO", "AVIF"})
+"""Formats that may hold several frames/pages; they are explicitly positioned on frame 0."""
+
+_LEGACY_NO_DRAFT_SUFFIXES = frozenset({".jpg", ".jpeg"})
+"""MPO-structured files with these suffixes keep the full decode they had in PIPELINE_VERSION 1
+(many phone JPEGs carry an MPF gain map and open as MPO). Enabling draft for them would change the
+cached output of existing libraries; drop this exception on the next PIPELINE_VERSION bump."""
 
 
 # --------------------------------------------------------------------------------------------
@@ -118,20 +149,56 @@ def scan_images(root: Path) -> list[ImageRecord]:
 # --------------------------------------------------------------------------------------------
 
 
-def _to_rgb_array(img: Image.Image) -> UInt8Array:
-    """Convert any Pillow mode to an HxWx3 uint8 RGB array (alpha composited on white)."""
+@cache
+def _lab_to_srgb() -> ImageCms.ImageCmsTransform:
+    """LAB (D50) -> sRGB transform. Pillow's plain ``convert`` does not handle LAB."""
+    return ImageCms.buildTransform(
+        ImageCms.createProfile("LAB"), ImageCms.createProfile("sRGB"), "LAB", "RGB"
+    )
+
+
+def _float_to_gray(arr: np.ndarray) -> UInt8Array:
+    """Scale a float ('F' mode) plane to uint8 using its value range. Non-finite values -> 0."""
+    finite = np.isfinite(arr)
+    if not finite.any():
+        raise ValueError("float image has no finite pixel values")
+    vals = arr[finite]
+    lo, hi = float(vals.min()), float(vals.max())
+    data = np.where(finite, arr, 0.0).astype(np.float64)
+    if lo >= 0.0 and hi <= 1.0:
+        data = data * 255.0  # normalized [0, 1]
+    elif lo >= 0.0 and hi <= 255.0:
+        pass  # already 8-bit range
+    elif lo >= 0.0 and hi <= 65535.0:
+        data = data / 257.0  # 16-bit range
+    else:
+        data = (data - lo) * (255.0 / (hi - lo))  # arbitrary range: min-max stretch
+    return np.clip(np.rint(data), 0, 255).astype(np.uint8)
+
+
+def _to_rgb_array(img: Image.Image, *, keyed_transparency: bool = False) -> UInt8Array:
+    """Convert any Pillow mode to an HxWx3 uint8 RGB array (alpha composited on white).
+
+    ``keyed_transparency`` also honours ``info['transparency']`` on L / RGB images (GIF frames).
+    """
     mode = img.mode
-    if mode == "RGB":
+    if mode == "RGB" and not (keyed_transparency and "transparency" in img.info):
         return np.asarray(img, dtype=np.uint8)
-    if mode.startswith("I") or mode == "F":
+    if mode == "F":
+        gray = _float_to_gray(np.asarray(img, dtype=np.float32))
+        return np.repeat(gray[:, :, None], 3, axis=2)
+    if mode.startswith("I"):
         # 16-bit / 32-bit grayscale. Pillow's convert("L") clips instead of scaling.
         arr = np.asarray(img)
         if mode.startswith("I;16") or (arr.size and int(arr.max()) > 255):
             arr = arr.astype(np.float32) / 257.0
         gray = np.clip(np.rint(arr), 0, 255).astype(np.uint8)
         return np.repeat(gray[:, :, None], 3, axis=2)
+    if mode == "LAB":
+        return np.asarray(ImageCms.applyTransform(img, _lab_to_srgb()), dtype=np.uint8)
     has_alpha = mode in ("RGBA", "LA", "PA", "RGBa", "La") or (
-        mode == "P" and "transparency" in img.info
+        "transparency" in img.info
+        and (mode == "P" or (keyed_transparency and mode in ("L", "RGB")))
     )
     if has_alpha:
         rgba = img.convert("RGBA")
@@ -148,6 +215,9 @@ def _decode(path: Path, max_side: int) -> tuple[UInt8Array, float, int, int]:
     if path.stat().st_size == 0:
         raise ValueError("empty file")
     with Image.open(path) as img:
+        fmt = img.format
+        if fmt in _MULTI_FRAME_FORMATS:
+            img.seek(0)  # deterministic: first frame / page / primary image only
         raw_w, raw_h = img.size
         if raw_w <= 0 or raw_h <= 0:
             raise ValueError(f"invalid image size {raw_w}x{raw_h}")
@@ -156,7 +226,10 @@ def _decode(path: Path, max_side: int) -> tuple[UInt8Array, float, int, int]:
         raw_long = max(raw_w, raw_h)
 
         drafted = False
-        if img.format == "JPEG" and raw_long >= 2 * max_side:
+        can_draft = fmt == "JPEG" or (
+            fmt == "MPO" and path.suffix.lower() not in _LEGACY_NO_DRAFT_SUFFIXES
+        )
+        if can_draft and raw_long >= 2 * max_side:
             # Reduced DCT decode (1/2, 1/4, 1/8) that keeps both sides >= the target size.
             s = max_side / raw_long
             target = (max(1, int(np.ceil(raw_w * s))), max(1, int(np.ceil(raw_h * s))))
@@ -176,7 +249,7 @@ def _decode(path: Path, max_side: int) -> tuple[UInt8Array, float, int, int]:
                 orig_w, orig_h = raw_h, raw_w
             else:
                 orig_w, orig_h = raw_w, raw_h
-            rgb = _to_rgb_array(oriented)
+            rgb = _to_rgb_array(oriented, keyed_transparency=fmt == "GIF")
         finally:
             if big:
                 _LARGE_DECODE_SEM.release()

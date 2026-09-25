@@ -156,3 +156,34 @@ Xcode CLT present. uv 0.12.13, Python 3.12 (pinned).
   297 no_match, 17 no_face, 0 error; 37.4 img/s; 14.4 s wall including model load; peak RSS
   1.27 GB. Cached `run` and `match` 0.21 s wall. The cold report is byte-identical to the
   production report.
+
+## Follow-up: more formats, event folders, export safety (branch feat/more-formats)
+
+- **Owner request:** support more image types, and recursive "event" folders mirrored in the
+  outputs. Owner decisions: keep the `outputs/matched/<rel>` layout (not directly under
+  outputs/); add common formats only (camera RAW declined).
+- vision-engineer: added `.jfif .jpe .mpo .avif .avifs .tif .tiff .gif`, no new dependencies.
+  Frame 0 for multi-frame files; LAB/float TIFF handling; GIF alpha on white; the JPEG draft path
+  for JFIF/JPE/MPO. MPO-structured `.jpg` files keep their old path, so output for all existing
+  formats is byte-identical and PIPELINE_VERSION is not bumped (no re-index). ADR-022.
+- test-engineer: `test_formats.py`, `test_event_folders.py` (`inputs/event1/photo1.jpg` →
+  `outputs/matched/event1/photo1.jpg`, nested folders, HEIC, Thai/space folder names,
+  idempotency), and real-model format tests (AVIF/TIFF/GIF/MPO → 6 faces, cosine > 0.95).
+  The tests were confirmed to fail against the old code.
+- **Incident (orchestrator error):** a verification `run` against the real `outputs/` found
+  `inputs/` emptied by the owner outside this session (their own 187-image run at 19:40 on
+  09-24). Stale cleanup deleted 2 previously exported copies. The orchestrator now uses scratch
+  outputs for verification (saved as memory).
+- **Product fix (ADR-023):** an empty scan writes nothing, never prunes the cache, and keeps
+  exports and reports. Exports whose source is missing or unscanned are never deleted. A
+  mass-removal guard (> 50% and > 20 files) needs `--prune-exports/--no-prune-exports` (toml
+  `prune_exports`). Tests updated and extended (`test_export_safety.py`).
+- **Gates (orchestrator):** ruff ✔, pyright ✔, 477 passed / 1 skipped over 10 full runs,
+  integration 17 passed, coverage 87%, doctor ✔. A scratch run on the empty inputs wrote
+  nothing.
+- **Resolved: the "hang" was system sleep.** Two stalled pytest runs lined up exactly with macOS
+  sleep in `pmset -g log` (Sleep 14:54:29 → Wake 15:04:03; Clamshell Sleep 15:16:08 → Wake 15:38:12
+  on 09-25). pytest's monotonic clock reported 39 s for a run whose wall time was > 5 min, and
+  `sample` showed the threads idle in timed lock waits. There is no deadlock and no code change.
+  `faulthandler_timeout = 120` stays in the pytest config as a safety net (after a sleep it may
+  print a harmless stack dump).

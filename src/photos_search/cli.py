@@ -39,7 +39,13 @@ from rich.table import Table
 from rich.text import Text
 
 from photos_search.config import ConfigError, Settings, load_settings, settings_to_dict
-from photos_search.export import ExportStats, atomic_write_text, export_results, write_reports
+from photos_search.export import (
+    ExportStats,
+    atomic_write_text,
+    export_results,
+    read_manifest_count,
+    write_reports,
+)
 from photos_search.index import CacheError, FaceIndex, read_meta
 from photos_search.matcher import (
     NOT_INDEXED_ERROR,
@@ -119,6 +125,13 @@ MinFaceOpt = Annotated[
 ]
 DetSizeOpt = Annotated[int | None, typer.Option("--det-size", help="Detector input size.")]
 DetThreshOpt = Annotated[float | None, typer.Option("--det-thresh", help="Detector threshold.")]
+PruneOpt = Annotated[
+    bool | None,
+    typer.Option(
+        "--prune-exports/--no-prune-exports",
+        help="Allow stale cleanup to remove more than half of the previous exports.",
+    ),
+]
 FlipOpt = Annotated[
     bool | None,
     typer.Option("--flip-augment/--no-flip-augment", help="Add flipped ref embeddings."),
@@ -393,13 +406,19 @@ def _match_and_export(
         min_face_px=settings.min_face_px,
     )
     t1 = time.perf_counter()
+    if not results:
+        # Nothing scanned: write nothing, keep previous reports and exports (§6.3.1 (e)).
+        logger.warning("no images to match; previous reports and exports kept")
+        return _MatchOutcome(results, ExportStats(0, 0, 0, 0, 0), t1 - t0, 0.0)
     write_reports(
         results,
         settings.outputs,
         model_fingerprint=index.model_fingerprint,
         settings_summary=_settings_summary(settings),
     )
-    stats = export_results(results, settings.outputs, mode=settings.export_mode)
+    stats = export_results(
+        results, settings.outputs, mode=settings.export_mode, prune=settings.prune_exports
+    )
     t2 = time.perf_counter()
     return _MatchOutcome(results, stats, t1 - t0, t2 - t1)
 
@@ -441,6 +460,12 @@ def _print_summary(
             f"{export.created} new, {export.replaced} replaced, {export.skipped} unchanged, "
             f"{export.removed} removed, {export.failed} failed",
         )
+        if export.kept_missing:
+            table.add_row("kept (source missing)", str(export.kept_missing))
+        if export.kept_unscanned:
+            table.add_row("kept (source not scanned)", str(export.kept_unscanned))
+        if export.cleanup_skipped:
+            table.add_row("cleanup skipped (use --prune-exports)", str(export.cleanup_skipped))
     table.add_row("elapsed", f"{elapsed_s:.2f} s")
     console.print(table)
     summary: dict[str, Any] = dict(summarize(results)) if results is not None else {}
@@ -468,10 +493,17 @@ def _rate_text(stats: PipelineStats) -> str:
     return f"{stats.n_processed / stats.elapsed_s:.1f}" if stats.elapsed_s > 0 else "n/a"
 
 
-def _warn_if_empty(records: Sequence[ImageRecord], root: Path) -> None:
-    if not records:
-        err_console.print(f"[yellow]no images found under {root}[/yellow]")
-        logger.info("no images found under %s", root)
+def _keep_previous_outputs(settings: Settings, t0: float) -> None:
+    """No images at all: touch neither exports, manifest nor reports (the inputs may be gone)."""
+    n = read_manifest_count(settings.outputs)
+    logger.warning(
+        "no images found under %s; keeping %d previous exports (stale cleanup skipped)",
+        settings.inputs,
+        n,
+    )
+    err_console.print("[yellow]nothing written: previous reports and exports kept[/yellow]")
+    logger.info("nothing written: previous reports and exports kept")
+    _print_summary(results=[], stats=None, elapsed_s=time.perf_counter() - t0)
 
 
 def _interrupted(stats: PipelineStats, t0: float) -> typer.Exit:
@@ -590,6 +622,7 @@ def run(
     det_size: DetSizeOpt = None,
     det_thresh: DetThreshOpt = None,
     flip_augment: FlipOpt = None,
+    prune_exports: PruneOpt = None,
 ) -> None:
     """Enroll refs, index inputs incrementally, match, export, and write reports."""
     t0 = time.perf_counter()
@@ -597,7 +630,9 @@ def run(
         settings = _settings(**_locals_without(locals(), "t0"))
         setup_logging(settings)
         records = _scan_inputs(settings)
-        _warn_if_empty(records, settings.inputs)
+        if not records:
+            _keep_previous_outputs(settings, t0)
+            return
         engine: FaceEngine | None = None
         cached = _fully_cached_index(settings, records)
         if cached is None:
@@ -717,10 +752,16 @@ def scan(
     with _guard(verbose):
         settings = _settings(**_locals_without(locals(), "t0"))
         setup_logging(settings)
+        records = _scan_inputs(settings)
+        if not records:  # never prune the cache on an empty scan (unmounted drive, wrong path)
+            logger.warning(
+                "no images found under %s; keeping the cache (cache prune skipped)",
+                settings.inputs,
+            )
+            _print_summary(results=None, stats=None, elapsed_s=time.perf_counter() - t0)
+            return
         engine = _make_engine(settings)
         with _open_index(settings, engine) as index:
-            records = _scan_inputs(settings)
-            _warn_if_empty(records, settings.inputs)
             index.prune_missing(settings.inputs, records)
             stats = _index_with_progress(settings, records, engine, index, "indexing")
         if stats.interrupted:
@@ -744,6 +785,7 @@ def match(
     det_size: DetSizeOpt = None,
     det_thresh: DetThreshOpt = None,
     flip_augment: FlipOpt = None,
+    prune_exports: PruneOpt = None,
 ) -> None:
     """Re-match from the cache only (never decodes images or creates model sessions)."""
     t0 = time.perf_counter()
@@ -759,7 +801,9 @@ def match(
         with FaceIndex(settings.cache_path, fingerprint, create=False) as index:
             gallery = get_gallery(settings, index, engine=None, allow_enroll=False)
             records = _scan_inputs(settings)
-            _warn_if_empty(records, settings.inputs)
+            if not records:
+                _keep_previous_outputs(settings, t0)
+                return
             outcome = _match_and_export(settings, index, gallery, records)
         n_missing = sum(1 for r in outcome.results if r.error == NOT_INDEXED_ERROR)
         if n_missing:
