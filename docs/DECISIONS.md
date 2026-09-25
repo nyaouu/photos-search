@@ -105,6 +105,8 @@ Reports are written atomically, sorted by `rel_path`, with no timestamps.
 
 **Consequences.** Idempotent, deterministic outputs; `match` after `run` is byte-identical. A lost
 manifest means stale files are not removed (warning logged) until the user clears `outputs/`.
+Amended by ADR-023: exports whose source is missing or unscanned are never deleted, an empty scan
+writes nothing, and mass removals need `--prune-exports`.
 
 ## ADR-007: Project subagents are not loadable mid-session; general-purpose agents adopt role files
 
@@ -390,3 +392,89 @@ come from `benchmarks/RESULTS.md` (median of 3 runs).
 
 **Consequences.** The shipped pipeline is the baseline plus ADR-019 and ADR-020. The remaining
 throughput levers (`det_size`, a faster recognizer) are quality decisions, tracked in PLAN R16.
+
+## ADR-022: More input formats without new dependencies
+
+**Context.** The owner asked for broader input format support. Camera RAW was explicitly declined:
+it would need rawpy/LibRaw, a new native dependency. Pillow 12.3 already reads several more formats.
+
+**Decision.** `IMAGE_EXTENSIONS` adds `.jfif .jpe .mpo .avif .avifs .tif .tiff .gif`, with no new
+dependencies (HEIC/HEIF stay on pillow-heif). Decode rules (DESIGN §9.2):
+- Multi-frame formats (GIF, AVIFS, multi-page TIFF, MPO) always decode frame 0 (`seek(0)` before
+  the size guard).
+- `.jfif`, `.jpe` and `.mpo` use the JPEG `draft` fast path. Exception: MPO-structured files with a
+  `.jpg`/`.jpeg` suffix (many phone JPEGs are MPO because of gain maps) keep their previous full
+  decode, so their cached output does not change.
+- LAB TIFFs are converted to sRGB with ImageCms; float (`F`) TIFFs are scaled by their value range;
+  GIF transparency is composited on white.
+- `PIPELINE_VERSION` is not bumped: output for every previously supported format is byte-identical
+  (verified).
+
+**Consequences.**
+- No re-index is needed; existing caches stay valid.
+- The MPO-`.jpg` exception is to be removed at the next `PIPELINE_VERSION` bump.
+- An AVIF with the `mif1` brand may be opened by pillow-heif instead of Pillow's AVIF plugin. Both
+  decode correctly.
+- Embedded colour profiles are still ignored.
+
+**Amendment (code review, feat/more-formats).** Two rare misnamed-file cases now decode
+differently than before: a float (`F`) TIFF saved with a `.png`/`.jpg` name (now range-scaled), and
+a GIF with keyed transparency named `.jpg` (now composited on white). `PIPELINE_VERSION` is still
+not bumped: such files are rare and at worst their fresh cached rows differ from what a re-decode
+would produce; they are refreshed at the next version bump or when the file changes.
+
+## ADR-023: Stale cleanup never deletes exports whose source is missing
+
+**Context.** The inputs folder was emptied between sessions. The next `run` found no images,
+matched nothing, and the ADR-006 stale cleanup deleted two previously exported copies from
+`outputs/matched/`. Their sources were gone, so those exports may have been the only remaining
+copies. The old rules (an empty inputs folder writes empty reports; every manifest entry that is
+no longer desired is deleted) treated "the source disappeared" the same as "the photo no longer
+matches".
+
+**Decision.** (DESIGN §6.3, §6.3.1 (e)–(g); amends ADR-006.)
+1. **Empty scan writes nothing.** If the inputs scan finds 0 images, `run` and `match` stop right
+   after the scan: a WARNING is logged, the previous reports, manifest and exports are kept, and
+   the exit code is 0. `run` does not load models or prune the cache. This supersedes the earlier
+   "empty inputs writes empty reports" rule. `export_results([])` is also a no-op as a backstop.
+2. **Only provably stale exports are removed.** An export is removed only if its source still
+   exists, was part of this scan, and now belongs in no bucket or a different one. Exports whose
+   source is missing (`kept_missing`) or exists but was not scanned (`kept_unscanned`) are kept
+   on disk and in the manifest.
+3. **Mass-removal guard.** If a cleanup would remove more than 50 % of the manifest **and** more
+   than 20 files, it is skipped entirely (`cleanup_skipped`, WARNING) unless `--prune-exports` or
+   toml `prune_exports = true` is set.
+4. `export.ExportStats` gains `kept_missing`, `kept_unscanned` and `cleanup_skipped` (default 0),
+   shown in the summary when non-zero. `types.py` is unchanged.
+
+**Consequences.**
+- Safer: no run can delete the only copy of a photo, and a wrong `--inputs`, an unmounted drive or
+  a mass threshold change cannot wipe `outputs/` silently.
+- Stale duplicates after renames: renaming or moving an event folder exports the photos under the
+  new path and keeps the old copies (`kept_missing`). The owner deletes them manually; the next
+  export then drops their manifest entries (amendment below).
+- `--prune-exports` bypasses only the mass-removal guard (rule 3). It does **not** override rule
+  2: exports of missing or unscanned sources are never deleted by the tool.
+- `outputs/` can grow with orphaned exports over time; this is accepted in exchange for never
+  losing data.
+- The public `pipeline.match_and_export` with empty records writes nothing (no reports, manifest
+  or exports) and returns `[]`, matching the CLI's empty-scan behaviour (rule 1).
+
+**Amendment (code review, feat/more-formats): identity-based checks.** (DESIGN §6.3.)
+- **Context.** Path-string checks misfired: a source seen through Unicode NFC vs NFD names, APFS
+  case-insensitive spellings or a symlinked `--inputs` looked "missing" or "unscanned"; a
+  tracked dest the user had edited or replaced could still be overwritten or deleted; entries for
+  dests the owner deleted persisted forever; on case-insensitive volumes, removing a stale key
+  could delete the file that a differently-cased desired key points to.
+- **Decision.**
+  - "Source exists and was scanned" is decided by file identity `(st_dev, st_ino)`.
+  - Manifest entries record `size`, `mtime_ns` and `ino` (copy/hardlink) or `target` (symlink)
+    of each export. A dest that no longer matches its recorded identity is user-owned: never
+    replaced or removed, WARNING, counted in `failed`, entry dropped.
+  - Entries whose dest no longer exists are dropped.
+  - Stale-key removal skips dests that are `samefile` with a desired dest (case aliases).
+  - Old manifests without the new fields remain valid (entries trusted, fields added on the next
+    create or verify). Manifest `version` stays 1.
+- **Consequences.** This replaces the earlier "kept entries persist (harmless)" wording. A user's
+  edit to an export is never lost. `kept_missing` now counts only kept files that still exist.
+  `types.py` is unchanged.

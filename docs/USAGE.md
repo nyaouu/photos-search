@@ -1,5 +1,33 @@
 # CLI Reference
 
+## Supported formats
+
+- **Raster:** JPEG (.jpg, .jpeg, .jfif, .jpe), HEIC/HEIF, PNG, WebP, BMP, AVIF (.avif, .avifs), TIFF (.tif, .tiff), GIF, MPO
+- **Multi-frame:** GIF, AVIFS, multi-page TIFF, and MPO files decode the first frame only
+- **Case-insensitive:** Extensions are matched case-insensitively (.JPG, .jpeg, etc.)
+- **Not supported:** Camera RAW formats; convert to JPEG or TIFF first
+
+---
+
+## Event folders and folder structure
+
+Inputs are scanned recursively. The folder structure is mirrored to `outputs/matched/` and `outputs/_review/`, so files with the same name in different event folders never collide.
+
+**Example:**
+```
+inputs/
+  vacation-2024/
+    day1/
+      photo.jpg     →  outputs/matched/vacation-2024/day1/photo.jpg
+      photo2.jpg    →  outputs/matched/vacation-2024/day2/photo2.jpg
+  trip-2023/
+    photo.jpg       →  outputs/matched/trip-2023/photo.jpg
+```
+
+Same `rel_path` (including subdirectories) is always preserved. Borderline-score photos go to `outputs/_review/<same rel_path>`.
+
+---
+
 ## Config precedence
 
 Settings are resolved in this order:
@@ -53,6 +81,49 @@ Both files contain the same data. Columns:
 
 ---
 
+## Export safety rules
+
+### When exports are deleted
+
+An exported copy is removed **only when**:
+1. Its source file still exists under the scanned `--inputs` folder
+2. The file has not been edited by you (identity check on size, mtime, and file inode)
+3. The file no longer matches the current thresholds (moves from matched to _review, or falls below review threshold)
+
+### When exports are kept
+
+An exported copy is **never deleted** if:
+- Its source file is missing (the photo was deleted or the drive was unmounted)
+- Its source exists but outside the current `--inputs` folder (e.g., a different event folder was renamed)
+- Its source exists but was not scanned this run
+- You manually edited or moved the export file (different inode/size/mtime than originally created)
+
+### Empty scan
+
+If the inputs scan finds zero images:
+- A WARNING is logged
+- Previous reports, exports and manifest are **kept untouched**
+- Exit code is 0
+- This prevents data loss if a drive was unplugged or wrong `--inputs` was given
+
+### Mass-removal guard
+
+If a cleanup would remove more than 50% of the existing manifest entries **and** more than 20 files:
+- Cleanup is **skipped entirely** unless you pass `--prune-exports` (or `prune_exports = true` in `photos-search.toml`)
+- A WARNING suggests using `--prune-exports` to proceed
+- This guards against large, accidental data loss from wrong `--inputs` or threshold changes
+
+**Note:** `--prune-exports` only bypasses the mass-removal guard. It does **not** override rule 2 above: exports of missing or unscanned sources are always kept.
+
+### Folder renaming
+
+If you rename an event folder (e.g., `inputs/trip/` → `inputs/trip-2024/`):
+- Photos are exported under the new path: `outputs/matched/trip-2024/...`
+- The old exports at `outputs/matched/trip/...` are kept (source is now "missing")
+- You can delete the old folder manually; the next `run` will drop those entries from the manifest
+
+---
+
 ## Command reference
 
 ### `photos-search run [OPTIONS]`
@@ -77,6 +148,7 @@ Both files contain the same data. Columns:
 | `--workers INT` | int >= 0 | auto | Decode workers (0 = sequential/no threading); default is CPU count - 2 (clamped 1–8) |
 | `--provider STR` | str | `auto` | Execution provider: `auto` (CoreML/CUDA/CPU), `coreml`, `cuda`, or `cpu` |
 | `--export-mode STR` | str | `copy` | Export mode: `copy` (safe, duplicates files), `hardlink` (faster, same FS), `symlink` (fastest) |
+| `--prune-exports` / `--no-prune-exports` | flag | off | Allow stale cleanup to remove more than 50% of previous exports if needed (guards against wrong `--inputs`) |
 | `--flip-augment` / `--no-flip-augment` | flag | `off` | Add horizontally flipped ref embeddings to the gallery (rarely helps) |
 | `--verbose / -v` | flag | off | Debug logging and tracebacks |
 
@@ -178,6 +250,7 @@ uv run photos-search scan --workers 2 --max-side 1280
 | `--max-side INT` | int >= 320 | `1920` | Decode long side (for fingerprint) |
 | `--provider STR` | str | `auto` | Execution provider (for fingerprint) |
 | `--export-mode STR` | str | `copy` | Export mode |
+| `--prune-exports` / `--no-prune-exports` | flag | off | Allow stale cleanup to remove more than 50% of previous exports if needed |
 | `--flip-augment` / `--no-flip-augment` | flag | `off` | (for fingerprint) |
 | `--verbose / -v` | flag | off | Debug logging |
 
@@ -372,6 +445,7 @@ workers = 6
 # Export and providers
 export_mode = "copy"
 provider = "auto"
+prune_exports = false
 
 # Logging
 verbose = false
@@ -403,5 +477,6 @@ verbose = false
 | `workers` | auto | >= 0; default: max(1, min(8, cpu_count - 2)) |
 | `provider` | `auto` | `auto`, `coreml`, `cuda`, `cpu` |
 | `export_mode` | `copy` | `copy`, `hardlink`, `symlink` |
+| `prune_exports` | `false` | `true`, `false` |
 | `flip_augment` | `false` | `true`, `false` |
 | `verbose` | `false` | `true`, `false` |

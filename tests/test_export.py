@@ -215,10 +215,32 @@ def test_manifest_content(inputs: Path, outputs: Path) -> None:
     m = manifest(outputs)
     assert m["version"] == 1
     assert list(m["entries"]) == ["_review/2024/a.jpg", "matched/b.jpg"]
+    st = (outputs / "matched" / "b.jpg").lstat()
     assert m["entries"]["matched/b.jpg"] == {
         "src": str((inputs / "b.jpg").absolute()),
         "mode": "copy",
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
     }
+
+
+@pytest.mark.parametrize("mode", ["hardlink", "symlink"])
+def test_manifest_fingerprint_per_mode(inputs: Path, outputs: Path, mode: str) -> None:
+    export_results([res(inputs, "b.jpg", MatchStatus.MATCH)], outputs, mode=mode)
+    dest = outputs / "matched" / "b.jpg"
+    src = str((inputs / "b.jpg").absolute())
+    entry = manifest(outputs)["entries"]["matched/b.jpg"]
+    if mode == "hardlink":
+        st = dest.lstat()
+        assert entry == {
+            "src": src,
+            "mode": "hardlink",
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "ino": st.st_ino,
+        }
+    else:
+        assert entry == {"src": src, "mode": "symlink", "target": src}
 
 
 def test_stale_cleanup_only_removes_tool_files(inputs: Path, outputs: Path) -> None:
@@ -227,6 +249,7 @@ def test_stale_cleanup_only_removes_tool_files(inputs: Path, outputs: Path) -> N
             res(inputs, "2024/a.jpg", MatchStatus.MATCH),
             res(inputs, "deep/x/y/c.png", MatchStatus.MATCH),
             res(inputs, "b.jpg", MatchStatus.MATCH),
+            res(inputs, "d.jpg", MatchStatus.MATCH),
         ],
         outputs,
         mode="copy",
@@ -235,18 +258,148 @@ def test_stale_cleanup_only_removes_tool_files(inputs: Path, outputs: Path) -> N
     user_top.write_bytes(b"user file")
     user_sibling = outputs / "matched" / "2024" / "keep.jpg"
     user_sibling.write_bytes(b"user file 2")
-    stats = export_results([res(inputs, "b.jpg", MatchStatus.MATCH)], outputs, mode="copy")
+    # a and c: source exists, scanned, now no_match -> removed. d: exists but not scanned -> kept.
+    stats = export_results(
+        [
+            res(inputs, "2024/a.jpg", MatchStatus.NO_MATCH, 0.1),
+            res(inputs, "deep/x/y/c.png", MatchStatus.NO_MATCH, 0.1),
+            res(inputs, "b.jpg", MatchStatus.MATCH),
+        ],
+        outputs,
+        mode="copy",
+    )
     assert stats.removed == 2
+    assert stats.kept_unscanned == 1
+    assert stats.kept_missing == 0
+    assert stats.cleanup_skipped == 0
     assert not (outputs / "matched" / "2024" / "a.jpg").exists()
     assert not (outputs / "matched" / "deep").exists()  # empty parents pruned
     assert (outputs / "matched").is_dir()  # stops at matched/
     assert user_top.read_bytes() == b"user file"
     assert user_sibling.read_bytes() == b"user file 2"  # dir with a user file is kept
     assert (outputs / "matched" / "b.jpg").exists()
-    assert list(manifest(outputs)["entries"]) == ["matched/b.jpg"]
+    assert (outputs / "matched" / "d.jpg").exists()
+    assert list(manifest(outputs)["entries"]) == ["matched/b.jpg", "matched/d.jpg"]
     # Sources are never removed.
     assert (inputs / "2024" / "a.jpg").exists()
     assert (inputs / "deep" / "x" / "y" / "c.png").exists()
+
+
+def test_export_of_missing_source_is_kept(inputs: Path, outputs: Path) -> None:
+    export_results(
+        [res(inputs, "b.jpg", MatchStatus.MATCH), res(inputs, "d.jpg", MatchStatus.REVIEW, 0.4)],
+        outputs,
+        mode="copy",
+    )
+    (inputs / "d.jpg").unlink()  # the export may now be the only copy
+    stats = export_results([res(inputs, "b.jpg", MatchStatus.MATCH)], outputs, mode="copy")
+    assert stats.kept_missing == 1
+    assert stats.removed == 0
+    assert (outputs / "_review" / "d.jpg").read_bytes() == b"content of d.jpg"
+    st = (outputs / "_review" / "d.jpg").lstat()
+    assert manifest(outputs)["entries"]["_review/d.jpg"] == {
+        "src": str((inputs / "d.jpg").absolute()),
+        "mode": "copy",
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+    }
+
+
+def test_empty_results_is_a_noop(
+    inputs: Path, outputs: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    export_results(
+        [res(inputs, "b.jpg", MatchStatus.MATCH), res(inputs, "d.jpg", MatchStatus.REVIEW, 0.4)],
+        outputs,
+        mode="copy",
+    )
+    before = snapshot(outputs)
+    manifest_bytes = (outputs / MANIFEST_NAME).read_bytes()
+    with caplog.at_level("WARNING", logger="photos_search.export"):
+        stats = export_results([], outputs, mode="copy")
+    assert stats == ExportStats(0, 0, 0, 0, 0)
+    assert snapshot(outputs) == before
+    assert (outputs / MANIFEST_NAME).read_bytes() == manifest_bytes
+    assert "keeping 2 previous exports" in caplog.text
+
+
+def test_empty_results_without_manifest_writes_nothing(outputs: Path) -> None:
+    stats = export_results([], outputs, mode="copy")
+    assert stats == ExportStats(0, 0, 0, 0, 0)
+    assert not (outputs / MANIFEST_NAME).exists()
+
+
+def _mass(inputs: Path, n: int) -> list[str]:
+    rels = [f"mass/{i:02d}.jpg" for i in range(n)]
+    for rel in rels:
+        (inputs / rel).parent.mkdir(parents=True, exist_ok=True)
+        (inputs / rel).write_bytes(rel.encode())
+    return rels
+
+
+@pytest.mark.parametrize("prune", [False, True])
+def test_mass_removal_guard(
+    inputs: Path, outputs: Path, prune: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    rels = _mass(inputs, 30)
+    export_results([res(inputs, r, MatchStatus.MATCH) for r in rels], outputs, mode="copy")
+    with caplog.at_level("WARNING", logger="photos_search.export"):
+        stats = export_results(
+            [res(inputs, r, MatchStatus.NO_MATCH, 0.1) for r in rels],
+            outputs,
+            mode="copy",
+            prune=prune,
+        )
+    if prune:
+        assert stats.removed == 30 and stats.cleanup_skipped == 0
+        assert not (outputs / "matched" / "mass").exists()
+        assert manifest(outputs)["entries"] == {}
+    else:
+        assert stats.removed == 0 and stats.cleanup_skipped == 30
+        assert len(list((outputs / "matched" / "mass").glob("*.jpg"))) == 30
+        assert len(manifest(outputs)["entries"]) == 30  # still owned, removable later
+        assert "--prune-exports" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("n_total", "n_remove", "skipped"),
+    [
+        (40, 20, False),  # 20 files is not "more than 20"
+        (40, 21, True),  # > 20 files and > 50 %
+        (60, 30, False),  # exactly 50 % is not "more than half"
+        (60, 31, True),
+    ],
+)
+def test_mass_removal_guard_boundaries(
+    inputs: Path, outputs: Path, n_total: int, n_remove: int, skipped: bool
+) -> None:
+    rels = _mass(inputs, n_total)
+    export_results([res(inputs, r, MatchStatus.MATCH) for r in rels], outputs, mode="copy")
+    results = [
+        res(inputs, r, MatchStatus.NO_MATCH if i < n_remove else MatchStatus.MATCH, 0.5)
+        for i, r in enumerate(rels)
+    ]
+    stats = export_results(results, outputs, mode="copy")
+    if skipped:
+        assert (stats.removed, stats.cleanup_skipped) == (0, n_remove)
+        assert len(manifest(outputs)["entries"]) == n_total
+    else:
+        assert (stats.removed, stats.cleanup_skipped) == (n_remove, 0)
+        assert len(manifest(outputs)["entries"]) == n_total - n_remove
+
+
+def test_kept_exports_do_not_count_toward_mass_guard(inputs: Path, outputs: Path) -> None:
+    # Missing and unscanned exports are never removal candidates, so only real removals count.
+    rels = _mass(inputs, 30)
+    export_results([res(inputs, r, MatchStatus.MATCH) for r in rels], outputs, mode="copy")
+    for r in rels[:25]:
+        (inputs / r).unlink()
+    stats = export_results(
+        [res(inputs, r, MatchStatus.NO_MATCH, 0.1) for r in rels[25:]], outputs, mode="copy"
+    )
+    assert stats.kept_missing == 25
+    assert stats.removed == 5
+    assert stats.cleanup_skipped == 0
 
 
 def test_status_change_moves_between_dirs(inputs: Path, outputs: Path) -> None:
@@ -259,7 +412,10 @@ def test_status_change_moves_between_dirs(inputs: Path, outputs: Path) -> None:
 
 def test_stale_symlink_removed_not_source(inputs: Path, outputs: Path) -> None:
     export_results([res(inputs, "b.jpg", MatchStatus.MATCH)], outputs, mode="symlink")
-    export_results([], outputs, mode="symlink")
+    stats = export_results(
+        [res(inputs, "b.jpg", MatchStatus.NO_MATCH, 0.1)], outputs, mode="symlink"
+    )
+    assert stats.removed == 1
     assert not os.path.lexists(outputs / "matched" / "b.jpg")
     assert (inputs / "b.jpg").read_bytes() == b"content of b.jpg"
 
@@ -267,18 +423,40 @@ def test_stale_symlink_removed_not_source(inputs: Path, outputs: Path) -> None:
 def test_missing_manifest_skips_cleanup(inputs: Path, outputs: Path) -> None:
     export_results([res(inputs, "b.jpg", MatchStatus.MATCH)], outputs, mode="copy")
     (outputs / MANIFEST_NAME).unlink()
-    stats = export_results([], outputs, mode="copy")
+    # b now no_match would be removed if the tool knew it had made the file; without a manifest
+    # the file is not provably ours, so it stays.
+    stats = export_results(
+        [res(inputs, "b.jpg", MatchStatus.NO_MATCH, 0.1), res(inputs, "d.jpg", MatchStatus.MATCH)],
+        outputs,
+        mode="copy",
+    )
     assert stats.removed == 0
+    assert stats.created == 1
     assert (outputs / "matched" / "b.jpg").exists()
-    assert manifest(outputs)["entries"] == {}
+    st = (outputs / "matched" / "d.jpg").lstat()
+    assert manifest(outputs)["entries"] == {
+        "matched/d.jpg": {
+            "src": str((inputs / "d.jpg").absolute()),
+            "mode": "copy",
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+        }
+    }
 
 
 def test_corrupt_manifest_skips_cleanup(inputs: Path, outputs: Path) -> None:
     export_results([res(inputs, "b.jpg", MatchStatus.MATCH)], outputs, mode="copy")
     (outputs / MANIFEST_NAME).write_text("{not json", encoding="utf-8")
-    export_results([], outputs, mode="copy")
+    stats = export_results(
+        [res(inputs, "b.jpg", MatchStatus.NO_MATCH, 0.1), res(inputs, "d.jpg", MatchStatus.MATCH)],
+        outputs,
+        mode="copy",
+    )
+    assert stats.removed == 0
     assert (outputs / "matched" / "b.jpg").exists()
-    assert manifest(outputs)["version"] == 1
+    m = manifest(outputs)
+    assert m["version"] == 1
+    assert list(m["entries"]) == ["matched/d.jpg"]
 
 
 def test_no_temp_files_left(inputs: Path, outputs: Path) -> None:
@@ -420,30 +598,71 @@ def test_copy_then_hardlink_becomes_hardlink(inputs: Path, outputs: Path) -> Non
     assert manifest(outputs)["entries"]["matched/b.jpg"]["mode"] == "hardlink"
 
 
-def test_symlink_pointing_elsewhere_is_replaced(inputs: Path, outputs: Path) -> None:
+def _assert_user_symlink_kept(
+    inputs: Path, outputs: Path, target: str, caplog: pytest.LogCaptureFixture
+) -> None:
     results = [res(inputs, "b.jpg", MatchStatus.MATCH)]
-    export_results(results, outputs, mode="symlink")
     dest = outputs / "matched" / "b.jpg"
-    dest.unlink()
-    os.symlink((inputs / "d.jpg").absolute(), dest)  # our manifest entry, wrong target
-    stats = export_results(results, outputs, mode="symlink")
-    assert stats.replaced == 1
-    assert os.readlink(dest) == str((inputs / "b.jpg").absolute())
-    assert (inputs / "d.jpg").read_bytes() == b"content of d.jpg"
+    with caplog.at_level("WARNING", logger="photos_search.export"):
+        stats = export_results(results, outputs, mode="symlink")
+    assert stats.failed == 1
+    assert (stats.created, stats.replaced, stats.removed, stats.skipped) == (0, 0, 0, 0)
+    assert os.readlink(dest) == target  # the user's symlink is left untouched
+    assert "matched/b.jpg" in caplog.text
+    assert "matched/b.jpg" not in manifest(outputs)["entries"]  # no longer tool-owned
+    # Later runs treat it as a user file in the way: still untouched.
     again = export_results(results, outputs, mode="symlink")
-    assert (again.skipped, again.replaced) == (1, 0)
+    assert again.failed == 1
+    assert os.readlink(dest) == target
+    assert (inputs / "b.jpg").read_bytes() == b"content of b.jpg"
+    assert (inputs / "d.jpg").read_bytes() == b"content of d.jpg"
 
 
-def test_relative_symlink_to_src_is_not_done(inputs: Path, outputs: Path) -> None:
-    # "done" requires readlink(dest) == str(abs_src) exactly.
+def test_symlink_repointed_elsewhere_is_user_owned(
+    inputs: Path, outputs: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    export_results([res(inputs, "b.jpg", MatchStatus.MATCH)], outputs, mode="symlink")
+    dest = outputs / "matched" / "b.jpg"
+    dest.unlink()
+    target = str((inputs / "d.jpg").absolute())
+    os.symlink(target, dest)  # the user re-pointed our symlink: now theirs
+    _assert_user_symlink_kept(inputs, outputs, target, caplog)
+
+
+def test_relative_symlink_to_src_is_user_owned(
+    inputs: Path, outputs: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Ours only if readlink(dest) equals the recorded target exactly; a relative link to the
+    # same source was made by someone else.
+    export_results([res(inputs, "b.jpg", MatchStatus.MATCH)], outputs, mode="symlink")
+    dest = outputs / "matched" / "b.jpg"
+    dest.unlink()
+    target = os.path.relpath(inputs / "b.jpg", dest.parent)
+    os.symlink(target, dest)
+    _assert_user_symlink_kept(inputs, outputs, target, caplog)
+
+
+@pytest.mark.parametrize("new_mode", ["copy", "hardlink"])
+def test_tool_symlink_matching_its_target_is_replaced_on_mode_switch(
+    inputs: Path, outputs: Path, new_mode: str
+) -> None:
     results = [res(inputs, "b.jpg", MatchStatus.MATCH)]
     export_results(results, outputs, mode="symlink")
     dest = outputs / "matched" / "b.jpg"
-    dest.unlink()
-    os.symlink(os.path.relpath(inputs / "b.jpg", dest.parent), dest)
-    stats = export_results(results, outputs, mode="symlink")
-    assert stats.replaced == 1
-    assert os.readlink(dest) == str((inputs / "b.jpg").absolute())
+    assert os.readlink(dest) == manifest(outputs)["entries"]["matched/b.jpg"]["target"]
+    stats = export_results(results, outputs, mode=new_mode)
+    assert (stats.replaced, stats.failed) == (1, 0)
+    assert not dest.is_symlink()
+    assert dest.read_bytes() == b"content of b.jpg"
+    assert manifest(outputs)["entries"]["matched/b.jpg"]["mode"] == new_mode
+    # And a tool symlink whose status changes is removed normally.
+    export_results(results, outputs, mode="symlink")
+    gone = export_results(
+        [res(inputs, "b.jpg", MatchStatus.NO_MATCH, 0.1)], outputs, mode="symlink"
+    )
+    assert (gone.removed, gone.failed) == (1, 0)
+    assert not os.path.lexists(dest)
+    assert (inputs / "b.jpg").read_bytes() == b"content of b.jpg"
 
 
 @pytest.mark.parametrize("mode", ["copy", "hardlink", "symlink"])
@@ -525,3 +744,25 @@ def test_symlinked_dir_never_deleted_through(tmp_path: Path, inputs: Path, outpu
     export_results([], outputs, mode="copy")
     assert (elsewhere / "a.jpg").read_bytes() == b"precious"
     assert (outputs / "matched" / "2024").is_symlink()
+
+
+def test_symlinked_dir_never_removed_through_on_cleanup(
+    tmp_path: Path, inputs: Path, outputs: Path
+) -> None:
+    # Same swap, but now the source is scanned and no longer matches: cleanup would remove the
+    # export, and must refuse rather than delete through the symlinked directory.
+    export_results([res(inputs, "2024/a.jpg", MatchStatus.MATCH)], outputs, mode="copy")
+    real = outputs / "matched" / "2024"
+    (real / "a.jpg").unlink()
+    real.rmdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "a.jpg").write_bytes(b"precious")
+    os.symlink(elsewhere, real, target_is_directory=True)
+    stats = export_results(
+        [res(inputs, "2024/a.jpg", MatchStatus.NO_MATCH, 0.1)], outputs, mode="copy"
+    )
+    assert stats.removed == 0
+    assert stats.failed == 1
+    assert (elsewhere / "a.jpg").read_bytes() == b"precious"
+    assert "matched/2024/a.jpg" in manifest(outputs)["entries"]

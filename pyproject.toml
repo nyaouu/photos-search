@@ -51,6 +51,7 @@ venv = ".venv"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+faulthandler_timeout = 120
 filterwarnings = ["ignore::FutureWarning:insightface.utils.face_align"]
 markers = [
     "integration: uses real InsightFace models (slower)",

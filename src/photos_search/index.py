@@ -436,6 +436,10 @@ class FaceIndex:
     # ----------------------------------------------------------------------------- maintenance
 
     def prune_missing(self, root: Path, present: Sequence[ImageRecord]) -> int:
+        if not present:
+            # An empty scan usually means an unmounted drive or a wrong path, not deletions.
+            logger.warning("no images found under %s; cache prune skipped", root)
+            return 0
         prefix = str(root.absolute()).rstrip(os.sep) + os.sep
         keep = {_rec_key(r) for r in present}
         deleted = 0

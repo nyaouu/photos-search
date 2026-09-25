@@ -27,8 +27,27 @@ from photos_search.types import DecodedImage, DecodeFailure, ImageRecord
 
 
 def test_extensions_constant() -> None:
-    assert frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif"}) == (
-        IMAGE_EXTENSIONS
+    assert (
+        frozenset(
+            {
+                ".jpg",
+                ".jpeg",
+                ".jfif",
+                ".jpe",
+                ".mpo",
+                ".png",
+                ".webp",
+                ".bmp",
+                ".heic",
+                ".heif",
+                ".avif",
+                ".avifs",
+                ".tif",
+                ".tiff",
+                ".gif",
+            }
+        )
+        == IMAGE_EXTENSIONS
     )
     assert imageio.MAX_IMAGE_PIXELS == 300_000_000
 
@@ -47,7 +66,9 @@ def test_extensions_constant() -> None:
         ("a.heif", True),
         ("my photo ภาพ.jpg", True),
         ("a.txt", False),
-        ("a.gif", False),
+        ("a.gif", True),
+        ("a.gifv", False),
+        ("a.svg", False),
         ("a.jpg.bak", False),
         ("jpg", False),
         (".hidden.jpg", False),

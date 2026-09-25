@@ -9,6 +9,8 @@ import json
 import logging
 import os
 import shutil
+import stat
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -24,6 +26,8 @@ MANIFEST_VERSION = 1
 HARDLINK_FALLBACK_MODE = "copy-fallback"
 """Manifest mode of a copy made because hardlinking failed (cross-device or not permitted)."""
 REPORT_VERSION = 1
+MASS_REMOVAL_FRACTION = 0.5
+MASS_REMOVAL_MIN_FILES = 20
 
 _SUBDIRS: dict[MatchStatus, str] = {MatchStatus.MATCH: "matched", MatchStatus.REVIEW: "_review"}
 
@@ -35,6 +39,12 @@ class ExportStats:
     replaced: int
     removed: int
     failed: int
+    kept_missing: int = 0
+    """Stale exports kept because their source file no longer exists on disk."""
+    kept_unscanned: int = 0
+    """Stale exports kept because their source was not part of this run's scan."""
+    cleanup_skipped: int = 0
+    """Removals withheld by the mass-removal guard (0 when cleanup ran or had nothing to do)."""
 
 
 def _safe_rel(rel_path: str) -> PurePosixPath | None:
@@ -186,7 +196,88 @@ class _Exporter:
         raise ValueError(f"unknown export mode {self.mode!r}")
 
 
-def _load_manifest(path: Path) -> dict[str, dict[str, str]] | None:
+Entry = dict[str, Any]
+"""Manifest entry: ``src``, ``mode`` and the dest fingerprint (``size``, ``mtime_ns``; ``ino``
+for hardlinks; ``target`` for symlinks). Entries from older manifests may lack the fingerprint."""
+
+_INT_FIELDS = ("size", "mtime_ns", "ino")
+
+
+def _parse_entry(v: Any) -> Entry:
+    entry: Entry = {"src": str(v["src"]), "mode": str(v.get("mode", "copy"))}
+    for f in _INT_FIELDS:
+        if isinstance(v.get(f), int) and not isinstance(v.get(f), bool):
+            entry[f] = v[f]
+    if isinstance(v.get("target"), str):
+        entry["target"] = v["target"]
+    return entry
+
+
+def _entry_for(src: Path, mode: str, dest: Path) -> Entry:
+    """Manifest entry for a dest this tool just created or verified, with its fingerprint."""
+    entry: Entry = {"src": str(src), "mode": mode}
+    try:
+        st = os.lstat(dest)
+        if mode == "symlink":
+            entry["target"] = os.readlink(dest)
+        else:
+            entry["size"] = st.st_size
+            entry["mtime_ns"] = st.st_mtime_ns
+            if mode == "hardlink":
+                entry["ino"] = st.st_ino
+    except OSError:
+        pass  # no fingerprint: treated as matching (legacy behaviour)
+    return entry
+
+
+def _still_ours(dest: Path, entry: Entry) -> bool:
+    """False when a manifest-owned dest was replaced by the user since this tool wrote it.
+
+    Entries without a fingerprint (older manifests) are treated as matching.
+    """
+    try:
+        st = os.lstat(dest)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if entry.get("mode") == "symlink":
+        target = entry.get("target")
+        if target is None:
+            return True
+        try:
+            return stat.S_ISLNK(st.st_mode) and os.readlink(dest) == target
+        except OSError:
+            return False
+    if entry.get("mode") == "hardlink":
+        ino = entry.get("ino")
+        # Size/mtime follow the source (same inode); only the inode identifies our link.
+        return ino is None or (stat.S_ISREG(st.st_mode) and st.st_ino == ino)
+    size, mtime_ns = entry.get("size"), entry.get("mtime_ns")
+    if size is None or mtime_ns is None:
+        return True
+    return stat.S_ISREG(st.st_mode) and st.st_size == size and st.st_mtime_ns == mtime_ns
+
+
+def _ident(path: str | os.PathLike[str]) -> tuple[int, int] | None:
+    """(st_dev, st_ino) of ``path`` following symlinks, or None if it can't be stat'ed."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return st.st_dev, st.st_ino
+
+
+def _nfc(path: str) -> str:
+    return unicodedata.normalize("NFC", path)
+
+
+def _fold(key: str) -> str:
+    """Key as a case-insensitive, normalisation-insensitive filesystem would see it."""
+    return unicodedata.normalize("NFC", key).casefold()
+
+
+def _load_manifest(path: Path) -> dict[str, Entry] | None:
     if not path.exists():
         return {}
     try:
@@ -194,13 +285,48 @@ def _load_manifest(path: Path) -> dict[str, dict[str, str]] | None:
         entries = data["entries"]
         if not isinstance(entries, dict):
             raise TypeError("entries is not an object")
-        return {
-            str(k): {"src": str(v["src"]), "mode": str(v.get("mode", "copy"))}
-            for k, v in entries.items()
-        }
+        return {str(k): _parse_entry(v) for k, v in entries.items()}
     except (OSError, ValueError, KeyError, TypeError) as exc:
         logger.warning("export manifest %s unreadable (%s); skipping stale cleanup", path, exc)
         return None
+
+
+def read_manifest_count(outputs: Path) -> int:
+    """Number of exports tracked in ``outputs/.manifest.json`` (0 if missing or unreadable)."""
+    path = outputs / MANIFEST_NAME
+    if not path.is_file():
+        return 0
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))["entries"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+    return len(entries) if isinstance(entries, dict) else 0
+
+
+def _aliases_desired(dest: Path, candidates: Sequence[Path]) -> bool:
+    """True when ``dest`` is the same directory entry as one of ``candidates``.
+
+    Compares ``lstat`` identity (not ``samefile``, which follows links): two distinct symlinks
+    or hardlinks to one source share a target, yet are different exports. ``candidates`` are the
+    desired dests whose key folds to the same case/normalisation-insensitive string.
+    """
+    try:
+        st = os.lstat(dest)
+    except OSError:
+        return False
+    for other in candidates:
+        try:
+            ost = os.lstat(other)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (ost.st_dev, ost.st_ino):
+            return True
+    return False
+
+
+def _is_mass_removal(n_remove: int, n_manifest: int) -> bool:
+    """True when a cleanup would remove more than half the manifest and more than 20 files."""
+    return n_remove > MASS_REMOVAL_MIN_FILES and n_remove > MASS_REMOVAL_FRACTION * n_manifest
 
 
 def _prune_empty_dirs(start: Path, stop_dirs: set[Path]) -> None:
@@ -213,8 +339,15 @@ def _prune_empty_dirs(start: Path, stop_dirs: set[Path]) -> None:
         d = d.parent
 
 
-def export_results(results: Sequence[ImageResult], outputs: Path, *, mode: str) -> ExportStats:
+def export_results(
+    results: Sequence[ImageResult], outputs: Path, *, mode: str, prune: bool = False
+) -> ExportStats:
     """§6.2 + §6.3. Per-file failures are logged and counted, never raised.
+
+    Stale cleanup safety: an export is removed only when its source still exists, was part of
+    this run's results, and now belongs in no bucket or a different one. With no results at all
+    nothing is touched. A cleanup that would remove more than half the manifest and more than 20
+    files is skipped unless ``prune`` is True.
 
     Raises OSError only if ``outputs`` itself is not writable (fatal).
     """
@@ -222,14 +355,33 @@ def export_results(results: Sequence[ImageResult], outputs: Path, *, mode: str) 
     if not os.access(outputs, os.W_OK):
         raise PermissionError(f"outputs directory is not writable: {outputs}")
     manifest_path = outputs / MANIFEST_NAME
+    if not results:
+        n = read_manifest_count(outputs)
+        logger.warning(
+            "no images to export; keeping %d previous exports (stale cleanup skipped)", n
+        )
+        return ExportStats(0, 0, 0, 0, 0)
     old = _load_manifest(manifest_path)
 
     desired: dict[str, Path] = {}
-    not_indexed: set[str] = set()  # sources whose status is unknown this run
+    # Sources of this run's results, by file identity (robust to Unicode normalisation, case and
+    # symlinked aliases of --inputs); NFC path strings only for sources that could not be stat'ed.
+    scanned_ids: set[tuple[int, int]] = set()
+    scanned_strs: set[str] = set()
+    not_indexed_ids: set[tuple[int, int]] = set()  # sources whose status is unknown this run
+    not_indexed_strs: set[str] = set()
     for r in sorted(results, key=lambda r: r.rel_path):
         src_str = os.path.abspath(r.abs_path)
-        if r.status is MatchStatus.ERROR and r.error == NOT_INDEXED_ERROR:
-            not_indexed.add(src_str)
+        ident = _ident(src_str)
+        is_not_indexed = r.status is MatchStatus.ERROR and r.error == NOT_INDEXED_ERROR
+        if ident is not None:
+            scanned_ids.add(ident)
+            if is_not_indexed:
+                not_indexed_ids.add(ident)
+        else:
+            scanned_strs.add(_nfc(src_str))
+            if is_not_indexed:
+                not_indexed_strs.add(_nfc(src_str))
         key = _key_for(r)
         if key is None:
             if r.status in _SUBDIRS:
@@ -238,11 +390,12 @@ def export_results(results: Sequence[ImageResult], outputs: Path, *, mode: str) 
         desired[key] = Path(src_str)
 
     exporter = _Exporter(mode)
-    new_entries: dict[str, dict[str, str]] = {}
+    new_entries: dict[str, Entry] = {}
     removed_keys: set[str] = set()
     # (key, src, existed_before) of the file being created right now, for interrupt recovery.
     current: tuple[str, Path, bool] | None = None
     created = skipped = replaced = removed = failed = 0
+    kept_missing = kept_unscanned = cleanup_skipped = 0
     try:
         for key, src in desired.items():
             dest = outputs.joinpath(*key.split("/"))
@@ -257,13 +410,20 @@ def export_results(results: Sequence[ImageResult], outputs: Path, *, mode: str) 
             if _is_done(dest, src, mode) or (fallback and _is_done(dest, src, "copy")):
                 skipped += 1
                 done_mode = mode if _is_done(dest, src, mode) else HARDLINK_FALLBACK_MODE
-                new_entries[key] = {"src": str(src), "mode": done_mode}
+                new_entries[key] = _entry_for(src, done_mode, dest)
                 continue
-            existed = dest.exists() or dest.is_symlink()
+            existed = os.path.lexists(dest)
             if existed and old_entry is None:
                 # Not ours (not in the manifest) and not identical: never touch it (§6.3).
                 logger.warning(
                     "not overwriting %s: file exists and was not created by this tool", key
+                )
+                failed += 1
+                continue
+            if existed and old_entry is not None and not _still_ours(dest, old_entry):
+                # The user replaced our export: it is theirs now (entry dropped).
+                logger.warning(
+                    "not overwriting %s: file was replaced since this tool created it", key
                 )
                 failed += 1
                 continue
@@ -277,7 +437,7 @@ def export_results(results: Sequence[ImageResult], outputs: Path, *, mode: str) 
                 if old_entry is not None:
                     new_entries[key] = old_entry  # keep tracking a file we made earlier
                 continue
-            new_entries[key] = {"src": str(src), "mode": used}
+            new_entries[key] = _entry_for(src, used, dest)
             current = None
             if existed:
                 replaced += 1
@@ -286,23 +446,71 @@ def export_results(results: Sequence[ImageResult], outputs: Path, *, mode: str) 
 
         if old is not None:
             stop_dirs = {outputs / "matched", outputs / "_review"}
+            # Desired dests by folded key: on case-insensitive APFS, keys differing only by case
+            # or Unicode normalisation name the same file.
+            desired_by_fold: dict[str, list[Path]] = {}
+            for dkey in desired:
+                desired_by_fold.setdefault(_fold(dkey), []).append(
+                    outputs.joinpath(*dkey.split("/"))
+                )
+            to_remove: list[tuple[str, Entry, PurePosixPath]] = []
             for key, entry in old.items():
                 if key in desired or key in new_entries:
                     continue
                 rel = _safe_rel(key)
                 if rel is None or rel.parts[0] not in ("matched", "_review"):
                     continue
+                dest = outputs.joinpath(*rel.parts)
+                if not os.path.lexists(dest):
+                    continue  # deleted by the owner: stop tracking it
+                if _aliases_desired(dest, desired_by_fold.get(_fold(key), [])):
+                    continue  # same file as a desired dest (tracked under that key)
                 src_str = entry["src"]
-                src_gone = not os.path.lexists(src_str)
-                if not src_gone and src_str in not_indexed:
-                    # Status unknown this run (e.g. not indexed after a fingerprint change).
+                src_id = _ident(src_str)
+                if src_id is None:
+                    # The export may be the only remaining copy: never delete it (keep owning it).
                     new_entries[key] = entry
+                    kept_missing += 1
                     continue
+                was_scanned = src_id in scanned_ids or _nfc(src_str) in scanned_strs
+                if not was_scanned or (
+                    src_id in not_indexed_ids or _nfc(src_str) in not_indexed_strs
+                ):
+                    # Status unknown this run (outside the scanned inputs, or not indexed).
+                    new_entries[key] = entry
+                    if not was_scanned:
+                        kept_unscanned += 1
+                    continue
+                to_remove.append((key, entry, rel))
+            if kept_missing:
+                logger.warning(
+                    "keeping %d exports whose source file no longer exists", kept_missing
+                )
+            if kept_unscanned:
+                logger.info("keeping %d exports whose source was not scanned", kept_unscanned)
+            if to_remove and not prune and _is_mass_removal(len(to_remove), len(old)):
+                logger.warning(
+                    "stale cleanup would remove %d of %d exports; skipped as a safety measure. "
+                    "Re-run with --prune-exports (or prune_exports = true) to remove them.",
+                    len(to_remove),
+                    len(old),
+                )
+                cleanup_skipped = len(to_remove)
+                new_entries.update({key: entry for key, entry, _rel in to_remove})
+                to_remove = []
+            for key, entry, rel in to_remove:
                 dest = outputs.joinpath(*rel.parts)
                 if _has_symlinked_parent(dest, outputs):
                     logger.warning("refusing to remove %s: a parent directory is a symlink", key)
                     failed += 1
                     new_entries[key] = entry
+                    continue
+                if not _still_ours(dest, entry):
+                    # The user replaced our export: it is theirs now (entry dropped).
+                    logger.warning(
+                        "not removing %s: file was replaced since this tool created it", key
+                    )
+                    failed += 1
                     continue
                 try:
                     if dest.is_symlink() or dest.is_file():
@@ -321,7 +529,7 @@ def export_results(results: Sequence[ImageResult], outputs: Path, *, mode: str) 
             key, src, existed = current
             dest = outputs.joinpath(*key.split("/"))
             if key not in entries and not existed and os.path.lexists(dest):
-                entries[key] = {"src": str(src), "mode": mode}
+                entries[key] = _entry_for(src, mode, dest)
         for key, entry in (old or {}).items():
             if key in entries or key in removed_keys:
                 continue
@@ -333,12 +541,21 @@ def export_results(results: Sequence[ImageResult], outputs: Path, *, mode: str) 
         raise
 
     _write_manifest(manifest_path, new_entries)
-    stats = ExportStats(created, skipped, replaced, removed, failed)
+    stats = ExportStats(
+        created,
+        skipped,
+        replaced,
+        removed,
+        failed,
+        kept_missing=kept_missing,
+        kept_unscanned=kept_unscanned,
+        cleanup_skipped=cleanup_skipped,
+    )
     logger.info("export: %s", stats)
     return stats
 
 
-def _write_manifest(path: Path, entries: Mapping[str, Mapping[str, str]]) -> None:
+def _write_manifest(path: Path, entries: Mapping[str, Mapping[str, Any]]) -> None:
     manifest = {
         "version": MANIFEST_VERSION,
         "entries": {k: dict(entries[k]) for k in sorted(entries)},
