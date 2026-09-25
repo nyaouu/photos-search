@@ -58,6 +58,8 @@ __all__ = ["DriveSource", "resolve_link"]
 
 _log = logging.getLogger(__name__)
 
+UNEXPECTED_REASON: Final = "unexpected"
+"""``FetchError.reason`` for a non-Drive exception raised while fetching (§19.1)."""
 MSG_GOOGLE_NATIVE_ROOT: Final = "this link points to a Google Docs file, not an image or folder"
 MSG_SHORTCUT_ROOT: Final = "this link is a shortcut that does not point to a usable file or folder"
 
@@ -583,7 +585,9 @@ class DriveSource:
         for entry in entries:
             final = names[entry.target_id]
             raw_parts = (*folder.raw_parts, entry.name)
-            if limit > 0 and st.n_images >= limit:
+            # Only more work (an image or a folder) past the limit truncates the listing;
+            # reported skips are recorded as usual and do not make it incomplete.
+            if limit > 0 and st.n_images >= limit and entry.kind in ("image", "folder"):
                 self._max_files(st, entry.target_id, "/".join(raw_parts))
                 raise _Stop
             if entry.kind == "folder":
@@ -635,8 +639,10 @@ class DriveSource:
         return error
 
     def _fetch(self, record: ImageRecord) -> FetchedBlob:
-        """The pipeline ``FetchFn`` (§4.7, §19.1): every ``DriveError`` becomes a
-        ``FetchError``; ``DriveCircuitOpen`` and cancellation are suppressed (DEBUG)."""
+        """The pipeline ``FetchFn`` (§4.7, §19.1): EVERY exception from the client becomes a
+        ``FetchError``, so a Drive failure can never become a ``PipelineError``.
+        ``DriveCircuitOpen``, cancellation, and RUN-scope errors other than the one that opened
+        the breaker are suppressed (DEBUG): the opening error is logged exactly once."""
         source_id = str(record.path)
         item = self._items.get(source_id)
         if item is None:
@@ -657,9 +663,18 @@ class DriveSource:
         except DriveCancelled as exc:
             error = FetchError(exc.reason, exc.message, suppressed=True)
         except DriveError as exc:
+            suppressed = False
             if exc.scope is ErrorScope.RUN:
                 self._note_fatal(exc)
-            error = FetchError(exc.reason, exc.message)
+                breaker = self._client.breaker
+                # Our client trips before raising, so the opener is the thread that holds the
+                # exact error object stored in the breaker; trip() covers other clients.
+                suppressed = not (breaker.trip(exc) or breaker.error is exc)
+            error = FetchError(exc.reason, exc.message, suppressed=suppressed)
+        except Exception as exc:
+            detail = redact(str(exc))[:200]
+            message = f"unexpected error while downloading ({type(exc).__name__})"
+            error = FetchError(UNEXPECTED_REASON, f"{message}: {detail}" if detail else message)
         raise self._record_failure(source_id, error) from None
 
     def download_to(self, item: DriveItem, dest: Path) -> int:

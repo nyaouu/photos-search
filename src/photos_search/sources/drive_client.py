@@ -14,13 +14,16 @@ Rules enforced here:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import random
+import re
 import threading
 import time
+import zlib
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -97,14 +100,22 @@ _log = logging.getLogger(__name__)
 R = DriveErrorReason
 
 CHUNK_BYTES: Final = 1024 * 1024
-MAX_JSON_BYTES: Final = 64 * 1024 * 1024
-"""A files.list page of 1000 entries is well below 2 MB; anything this large is not Drive."""
+MAX_JSON_BYTES = 32 * 1024 * 1024
+"""Cap on a (decompressed) list/get body: a files.list page of 1000 entries is well below 2 MB.
+Read at call time (tests lower it)."""
 MAX_ERROR_BODY_BYTES: Final = 64 * 1024
 RETRY_STATUSES: Final[frozenset[int]] = frozenset({500, 502, 503, 504})
 VALIDATE_TIMEOUT_S: Final = 5.0
 
 _MEDIA_HEADERS: Final[Mapping[str, str]] = {"Accept": "*/*", "Accept-Encoding": "identity"}
-"""Downloads ask for the raw bytes, so the per-file cap cannot be dodged by compression."""
+"""Downloads ask for the raw bytes; a response that is encoded anyway is refused."""
+_DECODERS: Final[Mapping[str, int]] = {
+    "gzip": 16 + zlib.MAX_WBITS,
+    "x-gzip": 16 + zlib.MAX_WBITS,
+    "deflate": zlib.MAX_WBITS,
+}
+"""The only encodings inflated (one layer, capped) for JSON and error bodies."""
+MSG_ENCODING: Final = "Google Drive sent a response with an unsupported content encoding"
 
 _RETRYABLE: Final[frozenset[DriveErrorReason]] = frozenset(
     {R.RATE_LIMITED, R.NETWORK, R.TIMEOUT, R.TRUNCATED, R.MD5_MISMATCH}
@@ -363,6 +374,23 @@ def parse_page(obj: Any) -> DrivePage:
 # --------------------------------------------------------------------------------------------
 
 
+_API_KEY_RE: Final = re.compile(r"[A-Za-z0-9_-]{8,}")
+MSG_BAD_KEY_CHARS: Final = (
+    f"the Google Drive API key in {API_KEY_ENV} contains characters that an API key cannot "
+    "contain (or is too short); copy the key again from the Google Cloud console"
+)
+
+
+def _checked_key(value: str) -> SecretStr:
+    """Wrap and register a key; raise ``DriveConfigError(INVALID_KEY)`` (message never shows
+    the value) unless it is at least 8 characters of ``[A-Za-z0-9_-]``."""
+    stripped = value.strip()
+    register_secret(stripped)
+    if _API_KEY_RE.fullmatch(stripped) is None:
+        raise DriveConfigError(R.INVALID_KEY, MSG_BAD_KEY_CHARS)
+    return SecretStr(stripped)
+
+
 def load_api_key(
     *, environ: Mapping[str, str] | None = None, dotenv_path: Path | None = None
 ) -> ApiKeyLookup:
@@ -372,9 +400,7 @@ def load_api_key(
     env = os.environ if environ is None else environ
     value = env.get(API_KEY_ENV)
     if value and value.strip():
-        key = SecretStr(value)
-        register_secret(key)
-        return ApiKeyLookup(key, "env")
+        return ApiKeyLookup(_checked_key(value), "env")
     path = dotenv_path if dotenv_path is not None else Path.cwd() / DOTENV_FILENAME
     try:
         values = dotenv_values(path, interpolate=False) if path.is_file() else {}
@@ -382,9 +408,7 @@ def load_api_key(
         values = {}
     value = values.get(API_KEY_ENV)
     if value and value.strip():
-        key = SecretStr(value)
-        register_secret(key)
-        return ApiKeyLookup(key, DOTENV_FILENAME)
+        return ApiKeyLookup(_checked_key(value), DOTENV_FILENAME)
     return ApiKeyLookup(None, "")
 
 
@@ -410,6 +434,8 @@ class DriveClient:
         if not isinstance(api_key, SecretStr):
             raise TypeError("api_key must be a SecretStr")
         register_secret(api_key)
+        if _API_KEY_RE.fullmatch(api_key.get_secret_value()) is None:
+            raise DriveConfigError(R.INVALID_KEY, MSG_BAD_KEY_CHARS)
         self._key = api_key
         self._settings = settings
         self._cancel = cancel if cancel is not None else threading.Event()
@@ -532,18 +558,25 @@ class DriveClient:
         self._breaker.check()
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(dest, flags, 0o644)
-        with os.fdopen(fd, "wb") as fh:
+        try:
+            with os.fdopen(fd, "wb") as fh:
 
-            def handle(resp: httpx.Response) -> int:
-                fh.seek(0)
-                fh.truncate()
-                return self._stream_body(resp, fh.write, expected_size, md5, cap)
+                def handle(resp: httpx.Response) -> int:
+                    fh.seek(0)
+                    fh.truncate()
+                    return self._stream_body(resp, fh.write, expected_size, md5, cap)
 
-            n = self._call(
-                f"/files/{file_id}", self._media_params(), resource_keys, handle, media=True
-            )
-            fh.flush()
-            os.fsync(fh.fileno())
+                n = self._call(
+                    f"/files/{file_id}", self._media_params(), resource_keys, handle, media=True
+                )
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            # We created dest (O_EXCL), so a partial file is ours to remove (the caller also
+            # cleans up; defense in depth).
+            with contextlib.suppress(OSError):
+                os.unlink(dest)
+            raise
         return n
 
     def validate_key(self) -> KeyCheck:
@@ -701,8 +734,17 @@ class DriveClient:
                 raise _Retry(make_error(R.TIMEOUT)) from None
             except httpx.TransportError:
                 raise _Retry(make_error(R.NETWORK)) from None
-            except httpx.RequestError:
-                # Decoding errors and other malformed responses.
+            except (
+                httpx.HTTPError,
+                httpx.StreamError,
+                httpx.InvalidURL,
+                httpx.CookieConflict,
+                zlib.error,
+                ValueError,
+                TypeError,
+            ):
+                # Decoding errors, malformed responses and protocol misuse: never let a raw
+                # httpx/ValueError escape the client (the fetch adapter would see it).
                 raise make_error(R.BAD_RESPONSE) from None
 
     def _open(
@@ -780,26 +822,59 @@ class DriveClient:
 
     # -- bodies ------------------------------------------------------------------------------
 
+    @staticmethod
+    def _codings(resp: httpx.Response) -> list[str]:
+        """``Content-Encoding`` tokens other than ``identity`` (lower-case, in order)."""
+        tokens = resp.headers.get_list("content-encoding", split_commas=True)
+        return [t for t in (x.strip().lower() for x in tokens) if t and t != "identity"]
+
+    def _iter_body(self, resp: httpx.Response, limit: int) -> Iterator[bytes]:
+        """Body bytes read with ``iter_raw`` (httpx never decodes them). An uncompressed body
+        is passed through; one ``gzip``/``deflate`` layer is inflated with a capped
+        ``decompressobj`` that stops once more than ``limit`` bytes were produced, so a
+        compression bomb never materializes. Other or chained encodings: ``bad_response``."""
+        codings = self._codings(resp)
+        if not codings:
+            yield from resp.iter_raw(CHUNK_BYTES)
+            return
+        if len(codings) != 1 or codings[0] not in _DECODERS:
+            raise make_error(R.BAD_RESPONSE, MSG_ENCODING)
+        inflater = zlib.decompressobj(_DECODERS[codings[0]])
+        produced = 0
+        for chunk in resp.iter_raw(CHUNK_BYTES):
+            data = chunk
+            while data:
+                out = inflater.decompress(data, limit - produced + 1)
+                produced += len(out)
+                if out:
+                    yield out
+                if produced > limit or inflater.eof:
+                    return
+                data = inflater.unconsumed_tail
+
     def _read_limited(self, resp: httpx.Response, limit: int) -> bytes:
+        """At most ``limit`` bytes of an error body; anything unreadable gives b"" (the
+        status code alone then classifies the error)."""
         buf = bytearray()
         try:
-            for chunk in resp.iter_bytes(CHUNK_BYTES):
+            for chunk in self._iter_body(resp, limit):
                 buf += chunk
                 if len(buf) >= limit:
                     break
-        except httpx.HTTPError:
-            pass
+        except (DriveError, httpx.HTTPError, httpx.StreamError, zlib.error):
+            return bytes(buf[:limit]) if not self._codings(resp) else b""
         return bytes(buf[:limit])
 
     def _read_json(self, resp: httpx.Response) -> Any:
         deadline = time.monotonic() + 2 * self._settings.timeout_s
+        limit = MAX_JSON_BYTES
         buf = bytearray()
-        for chunk in resp.iter_bytes(CHUNK_BYTES):
+        for chunk in self._iter_body(resp, limit):
             self._check_cancel()
             if time.monotonic() > deadline:
                 raise _Retry(make_error(R.TIMEOUT))
             buf += chunk
-            if len(buf) > MAX_JSON_BYTES:
+            if len(buf) > limit:
                 raise make_error(R.BAD_RESPONSE)
         try:
             return json.loads(bytes(buf))
@@ -814,10 +889,14 @@ class DriveClient:
         md5: str | None,
         cap: int,
     ) -> int:
-        """Stream decoded bytes to ``sink`` with the cap, size and md5 checks (DESIGN §7.5)."""
+        """Stream the raw body to ``sink`` with the cap, size and md5 checks (DESIGN §7.5).
+        Any ``Content-Encoding`` is refused (``bad_response``) before a byte is read, and the
+        body is read with ``iter_raw``, so the cap counts exactly the bytes received."""
+        if self._codings(resp):
+            raise make_error(R.BAD_RESPONSE, MSG_ENCODING)
         digest = hashlib.md5(usedforsecurity=False)
         n = 0
-        for chunk in resp.iter_bytes(CHUNK_BYTES):
+        for chunk in resp.iter_raw(CHUNK_BYTES):
             self._check_cancel()
             n += len(chunk)
             if n > cap:

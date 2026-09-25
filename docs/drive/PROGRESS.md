@@ -102,3 +102,35 @@ Branch `feat/drive-source`, created from `main` at `b02908d`. Spec: `DRIVE_PROMP
   - HTTP audit: the only two request builders use the literal `"GET"`.
 - Orchestrator added the `fatal` property to `DriveSourceProtocol` (the drive-engineer found a
   contract gap; this implements DESIGN §19.1).
+- REVIEW of 74bcb4c:
+  - security-reviewer: 1 major (nested `Content-Encoding` decoding bypasses the size cap; a
+    1.8 KB body reached a 3 GB peak), 2 minors (API key characters not validated; a partial
+    file is left by `download_to`). The rest is clean: the key never appears in URLs, hops,
+    default headers, or httpcore DEBUG logs; GET only; 27 adversarial names and URL-confusion
+    cases handled.
+  - code-reviewer: 0 blockers, 2 majors (ByteBudget starvation from a non-FIFO wakeup; a
+    Unicode-digit Retry-After raises ValueError, which becomes a PipelineError), 5 minors. The
+    `fetch=None` path is confirmed behaviorally unchanged.
+  - FIX iteration 1 is routed to drive-engineer (security 1–3, code majors, and minors 3 and 5)
+    and to pipeline-engineer (temp cleanup around `download_to`, one Event for stop and cancel).
+    The weak-test minors go to test-engineer in Phase 4. The folder classification order
+    (visited before depth; depth also applied to shortcut folders) is accepted as better than
+    §9 as written; the design is amended here.
+- Usage-limit interruption: drive-engineer and pipeline-engineer were cut off before writing
+  anything (the tree was clean) and were resumed with their context intact.
+- FIX iteration 1 (drive-engineer): the raw-byte cap with `iter_raw()` (media refuses any
+  Content-Encoding; JSON and error bodies are inflated one layer, capped at 32 MB / 64 KB),
+  key character validation, `download_to` unlinks on failure, a FIFO ByteBudget, ASCII-only
+  Retry-After, any exception → `FetchError("unexpected")`, a single unsuppressed breaker log,
+  and the max_files check before images or folders only. 329 Drive tests.
+- Step 2 (pipeline-engineer): `export_drive.py` (§11), `[drive]` config, and CLI wiring
+  (`--drive*` in a separate help panel, `drive ls`, the doctor Drive section, RedactingFilter,
+  lazy Drive imports, and one Event for stop and cancel).
+- Orchestrator decision: an incomplete listing caused by an ITEM-scope error (for example one
+  subfolder page failing with a 500 after retries) exits **0** with a warning, and cleanup is
+  skipped, as ADR-032 says. RUN-scope errors (key, quota, offline) exit 1 after the reports are
+  written. An export whose Drive file was removed is kept, like local exports under ADR-023.
+- **Orchestrator verification:** ruff ✔, pyright 0 ✔, **1153 passed / 1 skipped**, coverage
+  93% (cli 85, export_drive 87, drive modules 98–100). Local scratch reports are byte-identical
+  to the baseline. The `--help` diff against main only adds the "Google Drive" panel. Importing
+  `photos_search.cli` loads neither httpx nor dotenv.

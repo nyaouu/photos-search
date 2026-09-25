@@ -19,8 +19,10 @@ from __future__ import annotations
 import email.utils
 import logging
 import random
+import re
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -153,8 +155,12 @@ class Reservation:
 
 
 class ByteBudget:
-    """Condition-based counter of in-flight bytes (DESIGN §7.4). ``reserve`` waits while
-    ``used + n > total``, polling ``cancel``."""
+    """Condition-based counter of in-flight bytes (DESIGN §7.4), served in FIFO order.
+
+    Every ``reserve`` call takes a ticket; a waiter proceeds only when its ticket is at the head
+    of the queue AND ``used + n <= total``. So a large reservation (an unknown size reserves
+    ``max_file_bytes``) can never be starved by a stream of small ones. Waiting polls ``cancel``
+    every ``POLL_S``; a cancelled waiter leaves the queue and wakes the others."""
 
     def __init__(self, total_bytes: int) -> None:
         if total_bytes < 1:
@@ -162,6 +168,8 @@ class ByteBudget:
         self._total = total_bytes
         self._used = 0
         self._cond = threading.Condition()
+        self._queue: deque[int] = deque()
+        self._next_ticket = 0
 
     @property
     def total(self) -> int:
@@ -178,13 +186,20 @@ class ByteBudget:
             # Cannot happen with validated settings (max_file_mb <= inflight_mb); never deadlock.
             raise ValueError(f"reservation of {n} bytes exceeds the budget of {self._total}")
         with self._cond:
-            while self._used + n > self._total:
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            self._queue.append(ticket)
+            try:
+                while self._queue[0] != ticket or self._used + n > self._total:
+                    if cancel is not None and cancel.is_set():
+                        raise DriveCancelled()
+                    self._cond.wait(POLL_S)
                 if cancel is not None and cancel.is_set():
                     raise DriveCancelled()
-                self._cond.wait(POLL_S)
-            if cancel is not None and cancel.is_set():
-                raise DriveCancelled()
-            self._used += n
+                self._used += n
+            finally:
+                self._queue.remove(ticket)
+                self._cond.notify_all()
         return Reservation(self, n)
 
     def _give_back(self, n: int) -> None:
@@ -198,6 +213,9 @@ class ByteBudget:
 # --------------------------------------------------------------------------------------------
 
 
+_DIGITS_RE: Final = re.compile(r"[0-9]+")
+
+
 def parse_retry_after(value: str | None, *, now: float | None = None) -> float | None:
     """``Retry-After`` as seconds (delta-seconds or an HTTP date); None when absent/invalid."""
     if value is None:
@@ -205,16 +223,16 @@ def parse_retry_after(value: str | None, *, now: float | None = None) -> float |
     value = value.strip()
     if not value:
         return None
-    if value.isdigit():
-        return float(value)
     try:
+        if _DIGITS_RE.fullmatch(value):  # ASCII only: "\u00b2".isdigit() is True
+            return float(value)
         when = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError):
+        if when.tzinfo is None:
+            return None
+        current = time.time() if now is None else now
+        return when.timestamp() - current
+    except (TypeError, ValueError, IndexError, OverflowError):
         return None
-    if when.tzinfo is None:
-        return None
-    current = time.time() if now is None else now
-    return when.timestamp() - current
 
 
 @dataclass(frozen=True, slots=True)
@@ -311,6 +329,8 @@ def build_httpx_client(
         headers={
             "User-Agent": USER_AGENT_TEMPLATE.format(version=version),
             "Accept": "application/json",
+            # Only encodings the client inflates itself, capped (never br/zstd).
+            "Accept-Encoding": "gzip",
         },
         transport=transport,
     )

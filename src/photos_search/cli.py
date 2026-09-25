@@ -15,9 +15,11 @@ import platform
 import shutil
 import sqlite3
 import sys
+import threading
 import time
+import traceback
 import warnings
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
@@ -38,7 +40,15 @@ from rich.progress import (
 from rich.table import Table
 from rich.text import Text
 
-from photos_search.config import ConfigError, Settings, load_settings, settings_to_dict
+from photos_search.config import (
+    ConfigError,
+    Settings,
+    drive_settings_to_dict,
+    load_drive_settings,
+    load_settings,
+    settings_to_dict,
+    toml_keys,
+)
 from photos_search.export import (
     ExportStats,
     atomic_write_text,
@@ -55,18 +65,46 @@ from photos_search.matcher import (
     sweep_thresholds,
 )
 from photos_search.pipeline import STAGES, PipelineError, index_records
+from photos_search.sources.base import (
+    REPORTED_SKIP_REASONS,
+    USER_MESSAGES,
+    ApiKeyLookup,
+    DriveConfigError,
+    DriveDownloader,
+    DriveError,
+    DriveErrorReason,
+    DriveExportStats,
+    DriveItem,
+    DriveLink,
+    DriveRoot,
+    DriveSettings,
+    DriveUrlError,
+    ErrorScope,
+    FetchedBlob,
+    FetchError,
+    RedactingFilter,
+    ReportSources,
+    ReportSourceSummary,
+    SkipReason,
+    SourceKind,
+    SourceRowInfo,
+    redact,
+)
 from photos_search.types import (
     EngineProtocol,
     Gallery,
     ImageRecord,
     ImageResult,
     IndexProtocol,
+    MatchStatus,
     PipelineStats,
     RefFace,
 )
 
 if TYPE_CHECKING:
     from photos_search.engine import FaceEngine
+    from photos_search.sources.drive import DriveSource
+    from photos_search.sources.drive_client import DriveClient
 
 logger = logging.getLogger(__name__)
 
@@ -82,12 +120,20 @@ app = typer.Typer(
 )
 cache_app = typer.Typer(help="Manage the embedding cache.", no_args_is_help=True)
 app.add_typer(cache_app, name="cache")
+drive_app = typer.Typer(help="Inspect public Google Drive links (read-only).", no_args_is_help=True)
+app.add_typer(drive_app, name="drive")
 
 console = Console()
 err_console = Console(stderr=True)
 
 EXIT_FATAL = 1
 EXIT_INTERRUPTED = 130
+EXIT_INCOMPLETE = 2
+"""``drive ls`` only: the listing is incomplete (DESIGN §5.4)."""
+
+_redaction = {"active": False}
+"""True once a command uses Google Drive: fatal messages and ``--verbose`` tracebacks printed
+outside logging are passed through ``redact`` (DESIGN §14). Reset by ``_guard``."""
 
 
 class RefsChangedError(RuntimeError):
@@ -136,6 +182,66 @@ FlipOpt = Annotated[
     bool | None,
     typer.Option("--flip-augment/--no-flip-augment", help="Add flipped ref embeddings."),
 ]
+
+# Google Drive options live in their own help panel, so the existing "Options" panel (and its
+# column widths) renders exactly as before.
+DRIVE_PANEL = "Google Drive"
+DriveOpt = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--drive",
+        metavar="URL",
+        help="Public Google Drive folder or file link (repeatable).",
+        rich_help_panel=DRIVE_PANEL,
+        show_default=False,
+    ),
+]
+DriveConcurrencyOpt = Annotated[
+    int | None,
+    typer.Option(
+        "--drive-concurrency",
+        min=1,
+        max=32,
+        help="Parallel Google Drive downloads (default 8).",
+        rich_help_panel=DRIVE_PANEL,
+    ),
+]
+DriveMaxFilesOpt = Annotated[
+    int | None,
+    typer.Option(
+        "--drive-max-files",
+        min=0,
+        help="Stop listing a Drive root after N images (0 = unlimited).",
+        rich_help_panel=DRIVE_PANEL,
+    ),
+]
+DriveMaxDepthOpt = Annotated[
+    int | None,
+    typer.Option(
+        "--drive-max-depth",
+        min=0,
+        max=1000,
+        help="Folder levels listed below a Drive root (default 100).",
+        rich_help_panel=DRIVE_PANEL,
+    ),
+]
+DriveTimeoutOpt = Annotated[
+    float | None,
+    typer.Option(
+        "--drive-timeout",
+        min=0.5,
+        max=20.0,
+        help="Google Drive request timeout in seconds (default 20).",
+        rich_help_panel=DRIVE_PANEL,
+    ),
+]
+_DRIVE_PARAMS: tuple[str, ...] = (
+    "drive",
+    "drive_concurrency",
+    "drive_max_files",
+    "drive_max_depth",
+    "drive_timeout",
+)
 
 
 def _settings(**kw: Any) -> Settings:
@@ -202,6 +308,8 @@ def _fatal_types() -> tuple[type[BaseException], ...]:
         RefsChangedError,
         OSError,
         sqlite3.Error,
+        DriveError,
+        DriveUrlError,
     ]
     with contextlib.suppress(ImportError):
         from photos_search.engine import EngineError
@@ -217,6 +325,7 @@ def _fatal_types() -> tuple[type[BaseException], ...]:
 @contextlib.contextmanager
 def _guard(verbose: bool) -> Iterator[None]:
     """Map fatal errors to exit 1 with a one-line message and Ctrl+C to exit 130."""
+    _redaction["active"] = False
     try:
         yield
     except typer.Exit:
@@ -227,12 +336,19 @@ def _guard(verbose: bool) -> Iterator[None]:
     except Exception as exc:
         if not isinstance(exc, _fatal_types()):
             raise
+        redacting = _redaction["active"]
         if verbose:
-            err_console.print_exception()
+            if redacting:
+                err_console.print(Text(redact(traceback.format_exc())))
+            else:
+                err_console.print_exception()
         msg = str(exc)
         if isinstance(exc, sqlite3.Error):
             msg = f"cache is busy/locked; is another photos-search running? ({exc})"
-        err_console.print(f"[red]error:[/red] {msg}")
+        if redacting:
+            err_console.print(Text.assemble(("error:", "red"), " ", redact(msg)))
+        else:
+            err_console.print(f"[red]error:[/red] {msg}")
         logger.info("fatal: %s", exc, exc_info=True)  # file log only
         raise typer.Exit(EXIT_FATAL) from None
 
@@ -601,6 +717,928 @@ def _scan_inputs(settings: Settings, root: Path | None = None) -> list[ImageReco
     return scan_images(root if root is not None else settings.inputs)
 
 
+# ------------------------------------------------------------------------------ Google Drive
+#
+# Everything below runs only when a command uses Google Drive (docs/drive/DESIGN.md §5). The
+# ``sources.drive*`` modules (httpx, dotenv) are imported inside these functions only, so a
+# local-only command never loads them.
+
+
+def _drive_overrides(values: dict[str, Any]) -> dict[str, Any]:
+    """``--drive-*`` flag values as ``load_drive_settings`` overrides (None = not given)."""
+    return {
+        "concurrency": values.get("drive_concurrency"),
+        "max_files": values.get("drive_max_files"),
+        "max_depth": values.get("drive_max_depth"),
+        "timeout_s": values.get("drive_timeout"),
+    }
+
+
+def _inputs_explicit(inputs_cli: Path | None) -> bool:
+    """True when ``inputs`` was set on the command line or in the toml (ADR-032)."""
+    return inputs_cli is not None or "inputs" in toml_keys()
+
+
+def _parse_links(urls: Sequence[str]) -> list[DriveLink]:
+    from photos_search.sources.drive_url import parse_drive_url
+
+    return [parse_drive_url(u) for u in urls]
+
+
+def _install_redaction() -> None:
+    """``RedactingFilter`` on every root-logger handler; redacted fatal/traceback printing."""
+    _redaction["active"] = True
+    for h in logging.getLogger().handlers:
+        if not any(isinstance(f, RedactingFilter) for f in h.filters):
+            h.addFilter(RedactingFilter())
+
+
+def _load_key() -> ApiKeyLookup:
+    from photos_search.sources.drive_client import load_api_key
+
+    return load_api_key()
+
+
+def _require_key() -> ApiKeyLookup:
+    lookup = _load_key()
+    if not lookup.configured:
+        raise DriveConfigError(DriveErrorReason.MISSING_KEY)
+    return lookup
+
+
+def _make_drive_client(
+    lookup: ApiKeyLookup, settings: DriveSettings, stop: threading.Event
+) -> DriveClient:
+    """One client (one circuit breaker) per command; ``stop`` is its cancel event and also the
+    pipeline's ``stop_event``, so Ctrl+C or a pipeline failure aborts downloads promptly."""
+    from photos_search import __version__
+    from photos_search.sources.drive_client import DriveClient
+
+    assert lookup.key is not None
+    return DriveClient(lookup.key, settings, version=__version__, cancel=stop)
+
+
+def _say(text: str, *, style: str | None = None, stderr: bool = False) -> None:
+    """Print untrusted text (Drive names) without rich markup interpretation."""
+    (err_console if stderr else console).print(Text(redact(text), style=style or ""))
+
+
+@dataclasses.dataclass(slots=True)
+class _RootView:
+    """One Drive root as the match/report/export phase sees it (live listing or cache)."""
+
+    root: DriveRoot
+    items: dict[str, DriveItem]
+    """Indexable items by ``source_id``."""
+    skips: dict[str, DriveItem]
+    """Reported skips (``too_large`` / ``cannot_download``) by ``source_id``."""
+    complete: bool
+    from_cache: bool
+    n_images: int
+    skipped: dict[str, int]
+    errors: tuple[str, ...]
+    incomplete_reasons: tuple[str, ...]
+    source: DriveSource | None = None
+
+    @property
+    def listing_complete(self) -> bool:
+        """Complete in THIS run (a cached listing never allows cleanup)."""
+        return self.complete and not self.from_cache
+
+    def records(self) -> list[ImageRecord]:
+        return [it.to_record() for it in self.items.values()]
+
+
+def _view_of(source: DriveSource) -> _RootView:
+    lst = source.listing
+    return _RootView(
+        root=source.root,
+        items=dict(source.items),
+        skips=dict(source.reported_skips),
+        complete=lst.complete,
+        from_cache=False,
+        n_images=lst.n_images,
+        skipped=lst.skipped_by_reason(),
+        errors=tuple(
+            redact(f"{e.drive_path}: {e.message}" if e.drive_path else e.message)
+            for e in lst.errors
+        ),
+        incomplete_reasons=lst.incomplete_reasons,
+        source=source,
+    )
+
+
+def _resolve_sources(
+    links: Sequence[DriveLink],
+    client: DriveClient,
+    dsettings: DriveSettings,
+    stop: threading.Event,
+) -> tuple[list[DriveSource], int]:
+    """Resolve every root first, dedupe by resolved id, assign dirs as a set (ADR-037).
+
+    A root that cannot be resolved (not found, not public, a Docs file) is reported and
+    skipped; the others continue and the command exits 1 (DESIGN §19.2). RUN-scope errors
+    (key, quota, offline) are fatal here: nothing has been written yet.
+    """
+    from photos_search.sources.base import DriveCancelled
+    from photos_search.sources.drive import DriveSource, resolve_link
+    from photos_search.sources.drive_names import assign_root_dirs
+
+    resolved: dict[str, tuple[DriveLink, Any]] = {}
+    n_failed = 0
+    for link in links:
+        try:
+            meta = resolve_link(client, link)
+        except DriveError as exc:
+            if exc.scope is ErrorScope.RUN or isinstance(exc, DriveCancelled):
+                raise
+            logger.error("photos-search: %s: %s", link.canonical_url, exc.message)
+            n_failed += 1
+            continue
+        if meta.id in resolved:
+            logger.warning(
+                "--drive %s is the same folder as %s; ignored",
+                link.canonical_url,
+                resolved[meta.id][0].canonical_url,
+            )
+            continue
+        resolved[meta.id] = (link, meta)
+    dirs = assign_root_dirs([(rid, meta.name) for rid, (_l, meta) in resolved.items()])
+    sources = [
+        DriveSource(
+            resolved[rid][0],
+            client,
+            dsettings,
+            root_meta=resolved[rid][1],
+            dir_name=dirs[rid],
+            cancel=stop,
+        )
+        for rid in sorted(resolved)
+    ]
+    return sources, n_failed
+
+
+def _discover_all(sources: Sequence[DriveSource]) -> None:
+    for src in sources:
+        with err_console.status(f"Listing Google Drive: {src.label}"):
+            for _item in src.discover():
+                pass
+        lst = src.listing
+        logger.info(
+            "Drive %s: %d folders, %d entries, %d images, %d skipped, complete=%s",
+            src.label,
+            lst.n_folders,
+            lst.n_entries,
+            lst.n_images,
+            len(lst.skipped),
+            lst.complete,
+        )
+
+
+def _drive_local_records(
+    settings: Settings, *, inputs_explicit: bool
+) -> tuple[list[ImageRecord], bool]:
+    """Local records of a Drive command and whether local inputs were scanned (ADR-032)."""
+    if not inputs_explicit and not settings.inputs.exists():
+        logger.info("no local inputs folder (%s); scanning Google Drive only", settings.inputs)
+        return [], False
+    records = _scan_inputs(settings)
+    if any(r.rel_path.casefold().startswith("drive/") for r in records):
+        logger.warning(
+            "local inputs contain a top-level 'drive' folder; its exports share "
+            "outputs/matched/drive/ with Google Drive exports"
+        )
+    return records, True
+
+
+def _persist_listings(index: FaceIndex, sources: Sequence[DriveSource]) -> None:
+    """Cache every listing; prune a root's cache rows only after a complete listing."""
+    for src in sources:
+        lst = src.listing
+        items = [*src.items.values(), *src.reported_skips.values()]
+        index.put_drive_items(src.root, items, lst)
+        ids = [*src.items, *src.reported_skips]
+        if lst.complete and ids:
+            index.prune_drive_root(src.root.root_id, ids)
+        else:
+            why = ", ".join(lst.incomplete_reasons) if not lst.complete else "listing empty"
+            logger.info("Drive cache prune skipped for %s: listing incomplete (%s)", src.label, why)
+
+
+def _unique_drive_records(
+    views: Sequence[_RootView],
+) -> tuple[list[ImageRecord], dict[str, DriveSource]]:
+    """One record per file across roots; the first root in ``root_id`` order owns the fetch."""
+    unique: list[ImageRecord] = []
+    owners: dict[str, DriveSource] = {}
+    for v in views:
+        assert v.source is not None
+        for sid, item in v.items.items():
+            if sid not in owners:
+                owners[sid] = v.source
+                unique.append(item.to_record())
+    return unique, owners
+
+
+def _multi_root_fetch(owners: dict[str, DriveSource]) -> Callable[[ImageRecord], FetchedBlob]:
+    def fetch(record: ImageRecord) -> FetchedBlob:
+        src = owners.get(str(record.path))
+        if src is None:
+            raise FetchError(DriveErrorReason.BAD_REQUEST, "not part of this Google Drive listing")
+        return src.fetch(record)
+
+    return fetch
+
+
+def _all_cached_stats(n: int) -> PipelineStats:
+    return PipelineStats(
+        n_total=n,
+        n_cached=n,
+        n_processed=0,
+        n_errors=0,
+        n_faces=0,
+        elapsed_s=0.0,
+        stage_s=dict.fromkeys(STAGES, 0.0),
+    )
+
+
+def _merge_stats(a: PipelineStats | None, b: PipelineStats) -> PipelineStats:
+    if a is None:
+        return b
+    stage = dict(a.stage_s)
+    for k, v in b.stage_s.items():
+        stage[k] = stage.get(k, 0.0) + v
+    return PipelineStats(
+        n_total=a.n_total + b.n_total,
+        n_cached=a.n_cached + b.n_cached,
+        n_processed=a.n_processed + b.n_processed,
+        n_errors=a.n_errors + b.n_errors,
+        n_faces=a.n_faces + b.n_faces,
+        elapsed_s=a.elapsed_s + b.elapsed_s,
+        stage_s=stage,
+        interrupted=a.interrupted or b.interrupted,
+        n_fetch_failed=a.n_fetch_failed + b.n_fetch_failed,
+    )
+
+
+def _index_drive(
+    settings: Settings,
+    dsettings: DriveSettings,
+    records: Sequence[ImageRecord],
+    owners: dict[str, DriveSource],
+    engine: EngineProtocol,
+    index: IndexProtocol,
+    stop: threading.Event,
+) -> PipelineStats:
+    workers = 0 if settings.workers == 0 else dsettings.concurrency
+    with _progress(len(records), "Google Drive") as advance:
+        return index_records(
+            records,
+            engine,
+            index,
+            max_side=settings.max_side,
+            workers=workers,
+            batch_size=settings.batch_size,
+            progress=advance,
+            stop_event=stop,
+            fetch=_multi_root_fetch(owners),
+            decode_limit=max(1, settings.workers),
+        )
+
+
+_SKIP_MESSAGES: dict[SkipReason, str] = {
+    SkipReason.TOO_LARGE: (
+        "the file is larger than the per-file download limit ([drive] max_file_mb)"
+    ),
+    SkipReason.CANNOT_DOWNLOAD: USER_MESSAGES[DriveErrorReason.DOWNLOAD_DISABLED],
+}
+
+
+def _skip_results(views: Sequence[_RootView]) -> list[ImageResult]:
+    out: list[ImageResult] = []
+    for v in views:
+        for sid, it in v.skips.items():
+            reason = it.skip_reason
+            if reason not in REPORTED_SKIP_REASONS:
+                continue
+            assert reason is not None
+            out.append(
+                ImageResult(
+                    it.rel_path, Path(sid), MatchStatus.ERROR, None, 0, None, _SKIP_MESSAGES[reason]
+                )
+            )
+    return out
+
+
+def _report_sources(
+    settings: Settings,
+    views: Sequence[_RootView],
+    failures: Mapping[str, FetchError],
+    *,
+    local_scanned: bool,
+    n_local: int,
+) -> ReportSources:
+    summaries: list[ReportSourceSummary] = []
+    if local_scanned:
+        summaries.append(
+            ReportSourceSummary(
+                SourceKind.LOCAL, str(settings.inputs), complete=True, n_images=n_local
+            )
+        )
+    rows: dict[str, SourceRowInfo] = {}
+    for v in views:
+        summaries.append(
+            ReportSourceSummary(
+                SourceKind.DRIVE,
+                v.root.name,
+                root_id=v.root.root_id,
+                url=v.root.url,
+                complete=v.complete,
+                from_cache=v.from_cache,
+                n_images=v.n_images,
+                skipped=dict(v.skipped),
+                errors=v.errors,
+            )
+        )
+        for sid, it in v.items.items():
+            fail = failures.get(sid)
+            rows[sid] = SourceRowInfo(
+                SourceKind.DRIVE,
+                sid,
+                it.web_link,
+                "" if fail is None else fail.reason,
+                None if fail is None else fail.message,
+            )
+        for sid, it in v.skips.items():
+            reason = it.skip_reason
+            rows.setdefault(
+                sid,
+                SourceRowInfo(
+                    SourceKind.DRIVE,
+                    sid,
+                    it.web_link,
+                    "" if reason is None else str(reason),
+                    None if reason is None else _SKIP_MESSAGES.get(reason),
+                ),
+            )
+    return ReportSources(tuple(summaries), rows)
+
+
+class _ClientDownloader:
+    """``DriveDownloader`` for ``match --drive`` (no live listing, so no ``DriveSource``)."""
+
+    def __init__(self, client: DriveClient) -> None:
+        self._client = client
+
+    def download_to(self, item: DriveItem, dest: Path) -> int:
+        from photos_search.sources.base import DriveDownloadError
+
+        if item.skip_reason is SkipReason.CANNOT_DOWNLOAD:
+            raise DriveDownloadError(DriveErrorReason.DOWNLOAD_DISABLED)
+        return self._client.download_to(
+            item.file_id,
+            dest,
+            expected_size=item.expected_size,
+            md5=item.md5,
+            resource_keys=item.resource_keys,
+        )
+
+
+@dataclasses.dataclass(slots=True)
+class _DriveOutcome:
+    results: list[ImageResult]
+    local_export: ExportStats | None
+    drive_exports: list[DriveExportStats]
+
+
+def _drive_match_report_export(
+    settings: Settings,
+    index: IndexProtocol,
+    gallery: Gallery,
+    local: Sequence[ImageRecord],
+    views: Sequence[_RootView],
+    failures: Mapping[str, FetchError],
+    downloader: Callable[[_RootView], DriveDownloader | None],
+    *,
+    local_scanned: bool,
+) -> _DriveOutcome:
+    """One gallery over local + every root; reports with source columns; local export as
+    today (skipped with 0 local records); then one Drive export per root (DESIGN §5.1)."""
+    from photos_search.export_drive import export_drive_results
+
+    drive_records = [rec for v in views for rec in v.records()]
+    fm = index.load_face_matrix([*local, *drive_records])
+    matched = match_images(
+        fm,
+        gallery,
+        threshold=settings.threshold,
+        review_threshold=settings.review_threshold,
+        min_face_px=settings.min_face_px,
+    )
+    local_results = matched[: len(local)]
+    results = [*matched, *_skip_results(views)]
+    write_reports(
+        results,
+        settings.outputs,
+        model_fingerprint=index.model_fingerprint,
+        settings_summary=_settings_summary(settings),
+        sources=_report_sources(
+            settings, views, failures, local_scanned=local_scanned, n_local=len(local)
+        ),
+    )
+    local_export: ExportStats | None = None
+    if local:
+        local_export = export_results(
+            local_results, settings.outputs, mode=settings.export_mode, prune=settings.prune_exports
+        )
+    if views and settings.export_mode != "copy":
+        logger.warning(
+            "export mode %s is not available for Google Drive files; they are copied",
+            settings.export_mode,
+        )
+    exports: list[DriveExportStats] = []
+    pos = len(local)
+    for v in views:
+        n = len(v.items)
+        root_results = matched[pos : pos + n]
+        pos += n
+        stats = export_drive_results(
+            root_results,
+            {**v.items, **v.skips},
+            v.root,
+            settings.outputs,
+            downloader=downloader(v),
+            listing_complete=v.listing_complete,
+            mode=settings.export_mode,
+            prune=settings.prune_exports,
+        )
+        if stats.report_only:
+            logger.warning(
+                "%d Drive results were not exported (offline or no API key); run "
+                "'photos-search run --drive %s' to export them",
+                stats.report_only,
+                v.root.url,
+            )
+        exports.append(stats)
+    return _DriveOutcome(results, local_export, exports)
+
+
+def _print_drive_lines(
+    views: Sequence[_RootView],
+    exports: Sequence[DriveExportStats] | None,
+    *,
+    fresh_ids: set[str] | None,
+    failures: Mapping[str, FetchError],
+) -> None:
+    """DESIGN §13.5 summary lines (Drive commands only)."""
+    for i, v in enumerate(views):
+        n = len(v.items)
+        n_skipped = sum(v.skipped.values())
+        state = (
+            "listing complete"
+            if v.complete
+            else f"listing incomplete ({', '.join(v.incomplete_reasons) or 'unknown'})"
+        )
+        if v.from_cache:
+            state += " (from cache)"
+        if fresh_ids is None:
+            detail = "from cache"
+        else:
+            n_cached = sum(1 for sid in v.items if sid in fresh_ids)
+            n_failed = sum(1 for sid in v.items if sid in failures)
+            detail = (
+                f"{n_cached} cached, {max(0, n - n_cached - n_failed)} downloaded, "
+                f"{n_failed} failed"
+            )
+        _say(f'Drive "{v.root.name}": {n} images ({detail}), {n_skipped} skipped, {state}')
+        if exports is not None:
+            e = exports[i]
+            line = (
+                f'Drive exports "{v.root.name}": {e.created} created, {e.moved} moved, '
+                f"{e.replaced} replaced, {e.removed} removed, {e.failed} failed"
+            )
+            if e.report_only:
+                line += f", {e.report_only} not exported"
+            if e.cleanup_skipped:
+                line += f", cleanup skipped for {e.cleanup_skipped} (use --prune-exports)"
+            _say(line)
+    logger.info(
+        "drive summary: %s",
+        json.dumps(
+            [
+                {
+                    "root_id": v.root.root_id,
+                    "n_images": len(v.items),
+                    "complete": v.complete,
+                    "from_cache": v.from_cache,
+                    "export": None if exports is None else dataclasses.asdict(exports[i]),
+                }
+                for i, v in enumerate(views)
+            ]
+        ),
+    )
+
+
+def _merged_failures(sources: Sequence[DriveSource]) -> dict[str, FetchError]:
+    out: dict[str, FetchError] = {}
+    for src in sources:
+        for sid, err in src.fetch_failures.items():
+            out.setdefault(sid, err)
+    return out
+
+
+def _keep_previous_drive_outputs(t0: float) -> None:
+    logger.warning(
+        "no images found in the local inputs or on Google Drive; previous reports and exports kept"
+    )
+    err_console.print("[yellow]nothing written: previous reports and exports kept[/yellow]")
+    _print_summary(results=[], stats=None, elapsed_s=time.perf_counter() - t0)
+
+
+def _drive_run(
+    settings: Settings,
+    links: Sequence[DriveLink],
+    overrides: dict[str, Any],
+    *,
+    inputs_explicit: bool,
+    t0: float,
+    with_match: bool,
+) -> None:
+    """``run --drive`` (``with_match``) and ``scan --drive`` (DESIGN §5.1, §5.2)."""
+    dsettings = load_drive_settings(overrides)
+    lookup = _require_key()  # exit 1 before anything is written
+    setup_logging(settings)
+    _install_redaction()
+    logger.info("drive settings: %s", json.dumps(drive_settings_to_dict(dsettings)))
+    stop = threading.Event()  # ONE event: client cancel + index_records stop_event
+    client = _make_drive_client(lookup, dsettings, stop)
+    try:
+        _drive_run_body(
+            settings,
+            dsettings,
+            links,
+            client,
+            stop,
+            inputs_explicit=inputs_explicit,
+            t0=t0,
+            with_match=with_match,
+        )
+    except BaseException:
+        stop.set()  # Ctrl+C or any failure: abort downloads still in flight
+        raise
+    finally:
+        client.close()
+
+
+def _drive_run_body(
+    settings: Settings,
+    dsettings: DriveSettings,
+    links: Sequence[DriveLink],
+    client: DriveClient,
+    stop: threading.Event,
+    *,
+    inputs_explicit: bool,
+    t0: float,
+    with_match: bool,
+) -> None:
+    sources, n_root_failed = _resolve_sources(links, client, dsettings, stop)
+    local, local_scanned = _drive_local_records(settings, inputs_explicit=inputs_explicit)
+    _discover_all(sources)
+    views = [_view_of(s) for s in sources]
+    unique, owners = _unique_drive_records(views)
+    has_skips = any(v.skips for v in views)
+
+    def fatal_exit() -> None:
+        errors = [s.fatal for s in sources if s.fatal is not None]
+        breaker = client.breaker.error
+        if breaker is not None:
+            n = len(_merged_failures(sources))
+            logger.error(
+                "Google Drive: %s; %d files were not downloaded (see report.csv)",
+                breaker.message,
+                n,
+            )
+        elif errors:
+            logger.error("Google Drive: %s", errors[0].message)
+        if n_root_failed or errors or breaker is not None:
+            raise typer.Exit(EXIT_FATAL)
+
+    if not local and not unique and not (with_match and has_skips):
+        if with_match:
+            _keep_previous_drive_outputs(t0)
+        else:
+            logger.warning("no images found; keeping the cache (cache prune skipped)")
+            _print_summary(results=None, stats=None, elapsed_s=time.perf_counter() - t0)
+        fatal_exit()
+        return
+
+    engine: FaceEngine | None = None
+    cached = _fully_cached_index(settings, [*local, *unique]) if with_match else None
+    if cached is None:
+        engine = _make_engine(settings)
+    with cached.index if cached else _open_index(settings, _require(engine)) as index:
+        if with_match:
+            if cached is not None:
+                index.prune_missing(settings.refs, cached.ref_records)
+                gallery: Gallery | None = _gallery_from_refs(settings, cached.refs)
+            else:
+                gallery = get_gallery(settings, index, engine=engine, allow_enroll=True)
+        else:
+            gallery = None
+        _persist_listings(index, sources)
+        if local:
+            index.prune_missing(settings.inputs, local)
+        fresh_ids = {str(r.path) for r in index.split_fresh(unique)[0]}
+        stats: PipelineStats | None = None
+        if engine is None:
+            if local:
+                stats = _all_cached_stats(len(local))
+            stats = _merge_stats(stats, _all_cached_stats(len(unique)))
+        else:
+            if local:
+                stats = _index_with_progress(settings, local, engine, index, "indexing")
+                if stats.interrupted:
+                    raise _interrupted(stats, t0)
+            dstats = _index_drive(settings, dsettings, unique, owners, engine, index, stop)
+            stats = _merge_stats(stats, dstats)
+            if dstats.interrupted:
+                raise _interrupted(stats, t0)
+        failures = _merged_failures(sources)
+        outcome: _DriveOutcome | None = None
+        if gallery is not None:
+            by_root = {s.root.root_id: s for s in sources}
+
+            def downloader(v: _RootView) -> DriveDownloader | None:
+                return None if client.breaker.is_open else by_root[v.root.root_id]
+
+            t_match = time.perf_counter()
+            outcome = _drive_match_report_export(
+                settings,
+                index,
+                gallery,
+                local,
+                views,
+                failures,
+                downloader,
+                local_scanned=local_scanned,
+            )
+            logger.info("match+export %.3f s", time.perf_counter() - t_match)
+    _print_summary(
+        results=None if outcome is None else outcome.results,
+        stats=stats,
+        elapsed_s=time.perf_counter() - t0,
+        export=None if outcome is None else outcome.local_export,
+    )
+    _print_drive_lines(
+        views,
+        None if outcome is None else outcome.drive_exports,
+        fresh_ids=fresh_ids,
+        failures=failures,
+    )
+    fatal_exit()
+
+
+def _drive_match(
+    settings: Settings,
+    links: Sequence[DriveLink],
+    overrides: dict[str, Any],
+    *,
+    inputs_explicit: bool,
+    t0: float,
+) -> None:
+    """``match --drive``: offline from the cache (DESIGN §5.3). Never lists, decodes or
+    prunes; exports that need a download use the key when configured (best-effort)."""
+    dsettings = load_drive_settings(overrides)
+    if not settings.cache_path.is_file():
+        raise CacheError(
+            f"no cache at {settings.cache_path}; run 'photos-search run' or 'scan' first"
+        )
+    setup_logging(settings)
+    _install_redaction()
+    fingerprint = resolve_fingerprint(settings)
+    stop = threading.Event()
+    client: DriveClient | None = None
+    try:
+        with FaceIndex(settings.cache_path, fingerprint, create=False) as index:
+            gallery = get_gallery(settings, index, engine=None, allow_enroll=False)
+            roots: dict[str, Any] = {}
+            for link in links:
+                cached = index.load_drive_root(link.file_id)
+                if cached is None:
+                    raise CacheError(
+                        f"no cached listing for {link.canonical_url}; run "
+                        f"'photos-search scan --drive {link.canonical_url}' first"
+                    )
+                roots.setdefault(cached.root.root_id, cached)
+            views: list[_RootView] = []
+            for rid in sorted(roots):
+                cached = roots[rid]
+                items: dict[str, DriveItem] = {}
+                skips: dict[str, DriveItem] = {}
+                for it in index.load_drive_items(rid):
+                    (items if it.skip_reason is None else skips)[it.source_id] = it
+                counts: dict[str, int] = {}
+                for it in skips.values():
+                    counts[str(it.skip_reason)] = counts.get(str(it.skip_reason), 0) + 1
+                complete = (
+                    cached.last_complete_listing_id is not None
+                    and cached.last_complete_listing_id == cached.last_listing_id
+                )
+                views.append(
+                    _RootView(
+                        root=cached.root,
+                        items=items,
+                        skips=skips,
+                        complete=complete,
+                        from_cache=True,
+                        n_images=len(items),
+                        skipped=dict(sorted(counts.items())),
+                        errors=(),
+                        incomplete_reasons=() if complete else ("last listing incomplete",),
+                    )
+                )
+            local, local_scanned = _drive_local_records(settings, inputs_explicit=inputs_explicit)
+            if not local and not any(v.items or v.skips for v in views):
+                _keep_previous_drive_outputs(t0)
+                return
+            lookup = _load_key()
+            downloader: DriveDownloader | None = None
+            if lookup.configured:
+                client = _make_drive_client(lookup, dsettings, stop)
+                downloader = _ClientDownloader(client)
+            else:
+                logger.info("no Google Drive API key configured; Drive exports are report-only")
+            active = client
+
+            def pick(_v: _RootView) -> DriveDownloader | None:
+                return None if active is None or active.breaker.is_open else downloader
+
+            outcome = _drive_match_report_export(
+                settings, index, gallery, local, views, {}, pick, local_scanned=local_scanned
+            )
+    except BaseException:
+        stop.set()
+        raise
+    finally:
+        if client is not None:
+            client.close()
+    n_missing = sum(1 for r in outcome.results if r.error == NOT_INDEXED_ERROR)
+    if n_missing:
+        err_console.print(
+            f"[yellow]warning:[/yellow] {n_missing} inputs are not indexed; "
+            "run 'photos-search scan'"
+        )
+    _print_summary(
+        results=outcome.results,
+        stats=None,
+        elapsed_s=time.perf_counter() - t0,
+        export=outcome.local_export,
+    )
+    _print_drive_lines(views, outcome.drive_exports, fresh_ids=None, failures={})
+
+
+def _drive_doctor_rows() -> list[tuple[str, str]]:
+    """The doctor ``Drive`` section (DESIGN §13.4). Never raises, never prints the key, and
+    never changes doctor's exit code."""
+    rows = [("httpx", _pkg_version("httpx"))]
+    try:
+        lookup = _load_key()
+    except ImportError as exc:
+        rows.append(("API key", f"unknown (Drive support unavailable: {exc})"))
+        return rows
+    if not lookup.configured:
+        rows.append(("API key", "not configured"))
+        rows.append(("key check", "skipped (no key)"))
+        return rows
+    _install_redaction()
+    rows.append(("API key", f"configured ({lookup.source})"))
+    stop = threading.Event()
+    try:
+        client = _make_drive_client(lookup, DriveSettings(), stop)
+        try:
+            check = dataclasses.replace(client.validate_key(), source=lookup.source)
+        finally:
+            client.close()
+    except Exception as exc:
+        rows.append(("key check", redact(f"unknown ({type(exc).__name__}: {exc})")))
+        return rows
+    if check.status == "offline":
+        text = "offline (skipped)"
+    elif check.status == "ok":
+        text = "ok"
+    else:
+        text = f"{check.status}: {check.detail}" if check.detail else check.status
+    rows.append(("key check", redact(text)))
+    return rows
+
+
+# ------------------------------------------------------------------------------ drive ls
+
+
+def _ls_document(src: DriveSource) -> dict[str, Any]:
+    lst = src.listing
+    root = src.root
+    return {
+        "name": root.name,
+        "kind": str(root.kind),
+        "root_id": root.root_id,
+        "url": root.url,
+        "dir_name": root.dir_name,
+        "folders": lst.n_folders,
+        "entries": lst.n_entries,
+        "images": lst.n_images,
+        "total_image_bytes": lst.total_image_bytes,
+        "skipped": lst.skipped_by_reason(),
+        "errors": [
+            {"path": e.drive_path, "reason": str(e.reason), "message": e.message}
+            for e in lst.errors
+        ],
+        "complete": lst.complete,
+        "incomplete_reasons": list(lst.incomplete_reasons),
+    }
+
+
+def _human_bytes(n: int) -> str:
+    size = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{n} B"  # pragma: no cover
+
+
+@drive_app.command("ls")
+def drive_ls(
+    url: Annotated[str, typer.Argument(help="Public Google Drive folder or file link.")],
+    drive_concurrency: DriveConcurrencyOpt = None,
+    drive_max_files: DriveMaxFilesOpt = None,
+    drive_max_depth: DriveMaxDepthOpt = None,
+    drive_timeout: DriveTimeoutOpt = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print the listing as JSON.")] = False,
+    verbose: VerboseOpt = False,
+) -> None:
+    """List a public Drive folder or file (read-only: no cache, no outputs, no downloads)."""
+    with _guard(verbose):
+        links = _parse_links([url])
+        settings = _settings(verbose=verbose)
+        dsettings = load_drive_settings(_drive_overrides(locals()))
+        lookup = _require_key()
+        _configure_logging(settings, to_file=False)  # drive ls writes nothing
+        _install_redaction()
+        stop = threading.Event()
+        client = _make_drive_client(lookup, dsettings, stop)
+        try:
+            sources, n_failed = _resolve_sources(links, client, dsettings, stop)
+            if n_failed or not sources:
+                raise typer.Exit(EXIT_FATAL)
+            src = sources[0]
+            with err_console.status("Listing Google Drive..."):
+                for _item in src.discover():
+                    pass
+        except BaseException:
+            stop.set()
+            raise
+        finally:
+            client.close()
+        doc = _ls_document(src)
+        lst = src.listing
+        if json_out:
+            if verbose:
+                doc["skipped_examples"] = [
+                    {"reason": str(s.reason), "path": s.drive_path} for s in lst.skipped[:20]
+                ]
+            typer.echo(redact(json.dumps(doc, indent=2, ensure_ascii=False)))
+        else:
+            lines = [
+                f"name:        {doc['name']}",
+                f"kind:        {doc['kind']}",
+                f"url:         {doc['url']}",
+                f"folders:     {doc['folders']}",
+                f"entries:     {doc['entries']}",
+                f"images:      {doc['images']}",
+                f"image bytes: {doc['total_image_bytes']} ({_human_bytes(lst.total_image_bytes)})",
+            ]
+            skipped = doc["skipped"]
+            lines.append(
+                "skipped:     "
+                + (", ".join(f"{k} {v}" for k, v in skipped.items()) if skipped else "none")
+            )
+            if verbose:
+                lines.extend(f"  {s.reason}: {s.drive_path}" for s in lst.skipped[:20])
+            lines.append(f"errors:      {len(lst.errors)}")
+            lines.extend(f"  {e.drive_path or '/'}: {e.message}" for e in lst.errors)
+            lines.append(
+                "listing:     complete"
+                if lst.complete
+                else f"listing:     incomplete ({', '.join(lst.incomplete_reasons)})"
+            )
+            typer.echo(redact("\n".join(lines)))
+        if src.fatal is not None:
+            raise typer.Exit(EXIT_FATAL)
+        if not lst.complete:
+            raise typer.Exit(EXIT_INCOMPLETE)
+
+
 # ------------------------------------------------------------------------------ commands
 
 
@@ -623,11 +1661,28 @@ def run(
     det_thresh: DetThreshOpt = None,
     flip_augment: FlipOpt = None,
     prune_exports: PruneOpt = None,
+    drive: DriveOpt = None,
+    drive_concurrency: DriveConcurrencyOpt = None,
+    drive_max_files: DriveMaxFilesOpt = None,
+    drive_max_depth: DriveMaxDepthOpt = None,
+    drive_timeout: DriveTimeoutOpt = None,
 ) -> None:
     """Enroll refs, index inputs incrementally, match, export, and write reports."""
     t0 = time.perf_counter()
     with _guard(verbose):
-        settings = _settings(**_locals_without(locals(), "t0"))
+        if drive:
+            links = _parse_links(drive)
+            settings = _settings(**_locals_without(locals(), "t0", "links", *_DRIVE_PARAMS))
+            _drive_run(
+                settings,
+                links,
+                _drive_overrides(locals()),
+                inputs_explicit=_inputs_explicit(inputs),
+                t0=t0,
+                with_match=True,
+            )
+            return
+        settings = _settings(**_locals_without(locals(), "t0", *_DRIVE_PARAMS))
         setup_logging(settings)
         records = _scan_inputs(settings)
         if not records:
@@ -746,11 +1801,28 @@ def scan(
     cache_dir: CacheDirOpt = None,
     det_size: DetSizeOpt = None,
     det_thresh: DetThreshOpt = None,
+    drive: DriveOpt = None,
+    drive_concurrency: DriveConcurrencyOpt = None,
+    drive_max_files: DriveMaxFilesOpt = None,
+    drive_max_depth: DriveMaxDepthOpt = None,
+    drive_timeout: DriveTimeoutOpt = None,
 ) -> None:
     """Scan and index inputs into the cache (no matching)."""
     t0 = time.perf_counter()
     with _guard(verbose):
-        settings = _settings(**_locals_without(locals(), "t0"))
+        if drive:
+            links = _parse_links(drive)
+            settings = _settings(**_locals_without(locals(), "t0", "links", *_DRIVE_PARAMS))
+            _drive_run(
+                settings,
+                links,
+                _drive_overrides(locals()),
+                inputs_explicit=_inputs_explicit(inputs),
+                t0=t0,
+                with_match=False,
+            )
+            return
+        settings = _settings(**_locals_without(locals(), "t0", *_DRIVE_PARAMS))
         setup_logging(settings)
         records = _scan_inputs(settings)
         if not records:  # never prune the cache on an empty scan (unmounted drive, wrong path)
@@ -786,11 +1858,25 @@ def match(
     det_thresh: DetThreshOpt = None,
     flip_augment: FlipOpt = None,
     prune_exports: PruneOpt = None,
+    drive: DriveOpt = None,
+    drive_concurrency: DriveConcurrencyOpt = None,
+    drive_timeout: DriveTimeoutOpt = None,
 ) -> None:
     """Re-match from the cache only (never decodes images or creates model sessions)."""
     t0 = time.perf_counter()
     with _guard(verbose):
-        settings = _settings(**_locals_without(locals(), "t0"))
+        if drive:
+            links = _parse_links(drive)
+            settings = _settings(**_locals_without(locals(), "t0", "links", *_DRIVE_PARAMS))
+            _drive_match(
+                settings,
+                links,
+                _drive_overrides(locals()),
+                inputs_explicit=_inputs_explicit(inputs),
+                t0=t0,
+            )
+            return
+        settings = _settings(**_locals_without(locals(), "t0", *_DRIVE_PARAMS))
         # Never creates the cache (or its logs dir) or downloads models (§6.5).
         if not settings.cache_path.is_file():
             raise CacheError(
@@ -1077,6 +2163,12 @@ def doctor(
                     else str(settings.cache_path),
                 )
         console.print(table)
+        drive_table = Table(title="Drive", show_header=False)
+        drive_table.add_column("item", style="bold")
+        drive_table.add_column("value")
+        for item, value in _drive_doctor_rows():
+            drive_table.add_row(item, Text(value))
+        console.print(drive_table)
         for p in problems:
             err_console.print(f"[red]problem:[/red] {p}")
         if problems:

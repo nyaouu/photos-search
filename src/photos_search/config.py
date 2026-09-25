@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from photos_search.sources.base import DRIVE_TOML_TABLE, DriveSettings
+
 logger = logging.getLogger(__name__)
 
 PROVIDERS: tuple[str, ...] = ("auto", "coreml", "cuda", "cpu")
@@ -130,15 +132,38 @@ def _coerce(key: str, value: Any, source: str) -> Any:
     raise ConfigError(f"unsupported setting {key!r} in {source}")  # pragma: no cover
 
 
-def _read_toml(path: Path) -> dict[str, Any]:
+def _load_toml(path: Path) -> dict[str, Any]:
     try:
         with path.open("rb") as fh:
-            data = tomllib.load(fh)
+            return tomllib.load(fh)
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"invalid TOML in {path}: {exc}") from exc
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    data = _load_toml(path)
+    # The [drive] table is DriveSettings' (load_drive_settings), never a Settings key (ADR-030).
+    data.pop(DRIVE_TOML_TABLE, None)
     return {k: _coerce(k, v, str(path)) for k, v in data.items()}
+
+
+def _config_file(config_path: Path | None) -> Path | None:
+    """The toml to read (None when the default file does not exist)."""
+    path = config_path if config_path is not None else Path.cwd() / CONFIG_FILENAME
+    if path.is_file():
+        return path
+    if config_path is not None:
+        raise ConfigError(f"config file not found: {config_path}")
+    return None
+
+
+def toml_keys(*, config_path: Path | None = None) -> frozenset[str]:
+    """Top-level setting names set in the config file (the ``[drive]`` table excluded); used to
+    tell an explicit ``inputs`` from the default (ADR-032)."""
+    path = _config_file(config_path)
+    return frozenset() if path is None else frozenset(_read_toml(path))
 
 
 def _resolve(p: Path, base: Path) -> Path:
@@ -223,6 +248,63 @@ def load_settings(
     settings = Settings(**values)
     check_paths(settings)
     return settings
+
+
+_DRIVE_FIELDS: dict[str, type] = {
+    f.name: (float if f.type in ("float", float) else int)
+    for f in dataclasses.fields(DriveSettings)
+}
+DRIVE_KEY_IN_CONFIG_MESSAGE = (
+    "the Drive API key must not be stored in photos-search.toml; use "
+    "PHOTOS_SEARCH_DRIVE_API_KEY or .env"
+)
+
+
+def _coerce_drive(key: str, value: Any, source: str) -> int | float:
+    if key not in _DRIVE_FIELDS:
+        if "key" in key.casefold():
+            raise ConfigError(DRIVE_KEY_IN_CONFIG_MESSAGE)  # never echo the value
+        raise ConfigError(f"unknown drive setting {key!r} in {source}")
+    if isinstance(value, bool):
+        raise ConfigError(f"drive setting {key!r} in {source} must be a number")
+    if _DRIVE_FIELDS[key] is int:
+        if isinstance(value, int):
+            return value
+        raise ConfigError(f"drive setting {key!r} in {source} must be an integer")
+    if isinstance(value, int | float):
+        return float(value)
+    raise ConfigError(f"drive setting {key!r} in {source} must be a number")
+
+
+def load_drive_settings(
+    overrides: Mapping[str, Any] | None = None,
+    *,
+    config_path: Path | None = None,
+) -> DriveSettings:
+    """``DriveSettings`` with precedence defaults < ``[drive]`` toml table < overrides (keys
+    whose value is None are ignored). Invalid values raise ``ConfigError``. The API key is never
+    a setting (ADR-030)."""
+    values: dict[str, Any] = {}
+    path = _config_file(config_path)
+    if path is not None:
+        table = _load_toml(path).get(DRIVE_TOML_TABLE)
+        if table is not None:
+            if not isinstance(table, dict):
+                raise ConfigError(f"[{DRIVE_TOML_TABLE}] in {path} must be a table")
+            for k, v in table.items():
+                values[k] = _coerce_drive(str(k), v, str(path))
+    for k, v in (overrides or {}).items():
+        if v is not None:
+            values[k] = _coerce_drive(k, v, "command-line options")
+    try:
+        return DriveSettings(**values)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
+def drive_settings_to_dict(settings: DriveSettings) -> dict[str, Any]:
+    """JSON-safe dict for the ``drive settings:`` INFO line (contains no secret)."""
+    return {f.name: getattr(settings, f.name) for f in dataclasses.fields(settings)}
 
 
 def settings_to_dict(settings: Settings) -> dict[str, Any]:
