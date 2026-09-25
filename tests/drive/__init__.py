@@ -137,7 +137,7 @@ class Node:
         return out
 
 
-type Injected = httpx.Response | Exception | Callable[[httpx.Request], httpx.Response]
+type Injected = httpx.Response | BaseException | Callable[[httpx.Request], httpx.Response]
 
 
 class FakeDrive:
@@ -205,7 +205,7 @@ class FakeDrive:
         if not queue:
             return None
         item = queue.pop(0)
-        if isinstance(item, Exception):
+        if isinstance(item, BaseException):
             raise item
         if isinstance(item, httpx.Response):
             return item

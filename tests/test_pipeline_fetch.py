@@ -376,7 +376,10 @@ def test_stop_while_waiting_for_decode_slot(
         if n >= 2:
             waiting.set()
 
+    decodes: list[str] = []
+
     def slow_decode(record: ImageRecord, blob: bytes, max_side: int, **k: Any) -> DecodeResult:
+        decodes.append(str(record.path))
         waiting.wait(5)
         time.sleep(0.15)  # the other pool threads are now blocked on the decode semaphore
         stop.set()
@@ -391,6 +394,11 @@ def test_stop_while_waiting_for_decode_slot(
                         stop_event=stop)  # fmt: skip
         assert stats.interrupted is True
         assert stats.n_fetch_failed == 0
+        assert idx.split_fresh(drive)[1]  # the cancelled items stay todo
+    # Only the decode that held the slot ran: the fetched blobs waiting for the slot were
+    # cancelled by stop instead of being decoded after it (a stop-blind acquire decodes them).
+    assert len(decodes) == 1, decodes
+    assert len(remote.calls) >= 2  # at least one other blob really was waiting
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING and "cancel" in r.msg]
     assert remote.open_blobs == 0  # blobs of cancelled items were released
     assert_no_pipeline_threads()
@@ -417,11 +425,21 @@ def test_decode_limit_is_respected(
             with lock:
                 state["fetch_now"] -= 1
 
+    # The first ``limit`` decodes wait for each other, so the pipeline must run exactly
+    # ``limit`` at once to get past them (a limit that is too low times out the barrier and
+    # fails the run; one that is too high shows up in ``state["max"]``).
+    barrier = threading.Barrier(limit, timeout=5)
+    started = {"n": 0}
+
     def counting_decode(record: ImageRecord, blob: bytes, max_side: int, **k: Any) -> DecodeResult:
         with lock:
             state["now"] += 1
             state["max"] = max(state["max"], state["now"])
+            started["n"] += 1
+            first = started["n"] <= limit
         try:
+            if first:
+                barrier.wait()
             time.sleep(0.03)
             return real_decode_bytes(record, blob, max_side, **k)
         finally:
@@ -432,8 +450,11 @@ def test_decode_limit_is_respected(
     with FaceIndex(db_path, fake_engine.model_fingerprint) as idx:
         stats = run(drive, fake_engine, idx, workers=workers, decode_limit=limit, fetch=slow_fetch)
     assert stats.n_processed == len(drive)
-    assert 1 <= state["max"] <= limit
+    assert not barrier.broken  # the first ``limit`` decodes really ran together
+    assert state["max"] == limit
     assert state["fetch_max"] <= workers
+    if limit < workers:
+        assert state["fetch_max"] > limit  # downloads overlap beyond the decode limit
     assert remote.open_blobs == 0
 
 

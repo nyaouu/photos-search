@@ -22,6 +22,7 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
+from types import TracebackType
 from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
@@ -56,6 +57,7 @@ from photos_search.export import (
     read_manifest_count,
     write_reports,
 )
+from photos_search.export_drive import safe_text
 from photos_search.index import CacheError, FaceIndex, read_meta
 from photos_search.matcher import (
     NOT_INDEXED_ERROR,
@@ -66,6 +68,7 @@ from photos_search.matcher import (
 )
 from photos_search.pipeline import STAGES, PipelineError, index_records
 from photos_search.sources.base import (
+    API_KEY_ENV,
     REPORTED_SKIP_REASONS,
     USER_MESSAGES,
     ApiKeyLookup,
@@ -334,9 +337,17 @@ def _guard(verbose: bool) -> Iterator[None]:
         err_console.print("[yellow]interrupted[/yellow]")
         raise typer.Exit(EXIT_INTERRUPTED) from None
     except Exception as exc:
-        if not isinstance(exc, _fatal_types()):
-            raise
         redacting = _redaction["active"]
+        if not isinstance(exc, _fatal_types()):
+            if not redacting:
+                raise
+            # A Drive command: never let Python print an unredacted traceback (DESIGN §14).
+            if verbose:
+                err_console.print(Text(redact(traceback.format_exc())))
+            one_line = redact(f"unexpected error: {type(exc).__name__}: {exc}")
+            err_console.print(Text.assemble(("error:", "red"), " ", one_line))
+            logger.info("fatal: %s", one_line, exc_info=True)  # the filter redacts exc_text
+            raise typer.Exit(EXIT_FATAL) from None
         if verbose:
             if redacting:
                 err_console.print(Text(redact(traceback.format_exc())))
@@ -351,6 +362,8 @@ def _guard(verbose: bool) -> Iterator[None]:
             err_console.print(f"[red]error:[/red] {msg}")
         logger.info("fatal: %s", exc, exc_info=True)  # file log only
         raise typer.Exit(EXIT_FATAL) from None
+    finally:
+        _restore_excepthooks()
 
 
 class _RateColumn(ProgressColumn):
@@ -740,17 +753,52 @@ def _inputs_explicit(inputs_cli: Path | None) -> bool:
 
 
 def _parse_links(urls: Sequence[str]) -> list[DriveLink]:
+    """The first step of every Drive command, so redaction is active from here on."""
     from photos_search.sources.drive_url import parse_drive_url
+
+    _redaction["active"] = True
 
     return [parse_drive_url(u) for u in urls]
 
 
+_saved_hooks: dict[str, Any] = {}
+
+
+def _redacting_excepthook(
+    exc_type: type[BaseException], exc: BaseException, tb: TracebackType | None
+) -> None:
+    text = "".join(traceback.format_exception(exc_type, exc, tb))
+    sys.stderr.write(redact(text))
+
+
+def _redacting_thread_excepthook(args: threading.ExceptHookArgs) -> None:
+    if args.exc_type is SystemExit:
+        return
+    name = args.thread.name if args.thread is not None else "?"
+    text = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+    sys.stderr.write(redact(f"Exception in thread {name}:\n{text}"))
+
+
+def _restore_excepthooks() -> None:
+    if "sys" in _saved_hooks:
+        sys.excepthook = _saved_hooks.pop("sys")
+    if "threading" in _saved_hooks:
+        threading.excepthook = _saved_hooks.pop("threading")
+
+
 def _install_redaction() -> None:
-    """``RedactingFilter`` on every root-logger handler; redacted fatal/traceback printing."""
+    """``RedactingFilter`` on every root-logger handler, redacted fatal/traceback printing, and
+    redacting ``sys``/``threading`` excepthooks (restored when the command ends)."""
     _redaction["active"] = True
     for h in logging.getLogger().handlers:
         if not any(isinstance(f, RedactingFilter) for f in h.filters):
             h.addFilter(RedactingFilter())
+    if "sys" not in _saved_hooks:
+        _saved_hooks["sys"] = sys.excepthook
+        sys.excepthook = _redacting_excepthook
+    if "threading" not in _saved_hooks:
+        _saved_hooks["threading"] = threading.excepthook
+        threading.excepthook = _redacting_thread_excepthook
 
 
 def _load_key() -> ApiKeyLookup:
@@ -780,7 +828,7 @@ def _make_drive_client(
 
 def _say(text: str, *, style: str | None = None, stderr: bool = False) -> None:
     """Print untrusted text (Drive names) without rich markup interpretation."""
-    (err_console if stderr else console).print(Text(redact(text), style=style or ""))
+    (err_console if stderr else console).print(Text(safe_text(redact(text)), style=style or ""))
 
 
 @dataclasses.dataclass(slots=True)
@@ -880,13 +928,13 @@ def _resolve_sources(
 
 def _discover_all(sources: Sequence[DriveSource]) -> None:
     for src in sources:
-        with err_console.status(f"Listing Google Drive: {src.label}"):
+        with err_console.status(Text(f"Listing Google Drive: {safe_text(src.label)}")):
             for _item in src.discover():
                 pass
         lst = src.listing
         logger.info(
             "Drive %s: %d folders, %d entries, %d images, %d skipped, complete=%s",
-            src.label,
+            safe_text(src.label),
             lst.n_folders,
             lst.n_entries,
             lst.n_images,
@@ -921,8 +969,14 @@ def _persist_listings(index: FaceIndex, sources: Sequence[DriveSource]) -> None:
         if lst.complete and ids:
             index.prune_drive_root(src.root.root_id, ids)
         else:
-            why = ", ".join(lst.incomplete_reasons) if not lst.complete else "listing empty"
-            logger.info("Drive cache prune skipped for %s: listing incomplete (%s)", src.label, why)
+            why = (
+                f"listing incomplete ({', '.join(lst.incomplete_reasons)})"
+                if not lst.complete
+                else "listing empty"
+            )
+            logger.info(
+                "Drive cache prune skipped for %s: %s", safe_text(src.label), safe_text(why)
+            )
 
 
 def _unique_drive_records(
@@ -1121,6 +1175,7 @@ def _drive_match_report_export(
     downloader: Callable[[_RootView], DriveDownloader | None],
     *,
     local_scanned: bool,
+    not_exported_hint: Callable[[_RootView], str],
 ) -> _DriveOutcome:
     """One gallery over local + every root; reports with source columns; local export as
     today (skipped with 0 local records); then one Drive export per root (DESIGN §5.1)."""
@@ -1174,10 +1229,7 @@ def _drive_match_report_export(
         )
         if stats.report_only:
             logger.warning(
-                "%d Drive results were not exported (offline or no API key); run "
-                "'photos-search run --drive %s' to export them",
-                stats.report_only,
-                v.root.url,
+                "%d Drive results were not exported: %s", stats.report_only, not_exported_hint(v)
             )
         exports.append(stats)
     return _DriveOutcome(results, local_export, exports)
@@ -1312,9 +1364,10 @@ def _drive_run_body(
         errors = [s.fatal for s in sources if s.fatal is not None]
         breaker = client.breaker.error
         if breaker is not None:
-            n = len(_merged_failures(sources))
+            reason = str(breaker.reason)
+            n = sum(1 for f in _merged_failures(sources).values() if f.reason == reason)
             logger.error(
-                "Google Drive: %s; %d files were not downloaded (see report.csv)",
+                "Google Drive: %s; %d files were not downloaded because of it (see report.csv)",
                 breaker.message,
                 n,
             )
@@ -1371,6 +1424,14 @@ def _drive_run_body(
             def downloader(v: _RootView) -> DriveDownloader | None:
                 return None if client.breaker.is_open else by_root[v.root.root_id]
 
+            def run_hint(v: _RootView) -> str:
+                err = client.breaker.error
+                why = (
+                    "Google Drive is unavailable" if err is None else f"Google Drive: {err.message}"
+                )
+                cmd = "run" if with_match else "scan"
+                return f"{why}; re-run 'photos-search {cmd} --drive {v.root.url}' later"
+
             t_match = time.perf_counter()
             outcome = _drive_match_report_export(
                 settings,
@@ -1381,6 +1442,7 @@ def _drive_run_body(
                 failures,
                 downloader,
                 local_scanned=local_scanned,
+                not_exported_hint=run_hint,
             )
             logger.info("match+export %.3f s", time.perf_counter() - t_match)
     _print_summary(
@@ -1473,8 +1535,26 @@ def _drive_match(
             def pick(_v: _RootView) -> DriveDownloader | None:
                 return None if active is None or active.breaker.is_open else downloader
 
+            def match_hint(v: _RootView) -> str:
+                again = f"'photos-search match --drive {v.root.url}'"
+                if active is None:
+                    return f"no Google Drive API key configured (set {API_KEY_ENV}); then {again}"
+                err = active.breaker.error
+                why = (
+                    "Google Drive is unavailable" if err is None else f"Google Drive: {err.message}"
+                )
+                return f"{why} (offline?); re-run {again} when online"
+
             outcome = _drive_match_report_export(
-                settings, index, gallery, local, views, {}, pick, local_scanned=local_scanned
+                settings,
+                index,
+                gallery,
+                local,
+                views,
+                {},
+                pick,
+                local_scanned=local_scanned,
+                not_exported_hint=match_hint,
             )
     except BaseException:
         stop.set()
@@ -1482,12 +1562,22 @@ def _drive_match(
     finally:
         if client is not None:
             client.close()
-    n_missing = sum(1 for r in outcome.results if r.error == NOT_INDEXED_ERROR)
-    if n_missing:
+    missing = {str(r.abs_path) for r in outcome.results if r.error == NOT_INDEXED_ERROR}
+    n_local_missing = sum(1 for rec in local if str(rec.path) in missing)
+    if n_local_missing:
         err_console.print(
-            f"[yellow]warning:[/yellow] {n_missing} inputs are not indexed; "
+            f"[yellow]warning:[/yellow] {n_local_missing} inputs are not indexed; "
             "run 'photos-search scan'"
         )
+    for v in views:
+        n_drive_missing = sum(1 for sid in v.items if sid in missing)
+        if n_drive_missing:
+            _say(
+                f'warning: {n_drive_missing} Google Drive images of "{v.root.name}" are not '
+                f"indexed; run 'photos-search scan --drive {v.root.url}'",
+                style="yellow",
+                stderr=True,
+            )
     _print_summary(
         results=outcome.results,
         stats=None,
@@ -1505,6 +1595,11 @@ def _drive_doctor_rows() -> list[tuple[str, str]]:
         lookup = _load_key()
     except ImportError as exc:
         rows.append(("API key", f"unknown (Drive support unavailable: {exc})"))
+        return rows
+    except DriveError as exc:  # e.g. a malformed key: the message never contains the value
+        _install_redaction()
+        rows.append(("API key", redact(f"invalid: {exc.message}")))
+        rows.append(("key check", "skipped (invalid key)"))
         return rows
     if not lookup.configured:
         rows.append(("API key", "not configured"))
@@ -1558,6 +1653,21 @@ def _ls_document(src: DriveSource) -> dict[str, Any]:
     }
 
 
+def _terminal_json(text: str) -> str:
+    """JSON with every non-printable character inside strings written as a ``\\uXXXX`` escape
+    (still valid JSON, and the same data), so Drive names cannot inject terminal escapes."""
+    return "".join(
+        c
+        if c.isprintable() or c == "\n"
+        else "".join(
+            f"\\u{int.from_bytes(b[i : i + 2], 'big'):04x}"
+            for b in (c.encode("utf-16-be"),)
+            for i in range(0, len(b), 2)
+        )
+        for c in text
+    )
+
+
 def _human_bytes(n: int) -> str:
     size = float(n)
     for unit in ("B", "KB", "MB", "GB"):
@@ -1607,7 +1717,7 @@ def drive_ls(
                 doc["skipped_examples"] = [
                     {"reason": str(s.reason), "path": s.drive_path} for s in lst.skipped[:20]
                 ]
-            typer.echo(redact(json.dumps(doc, indent=2, ensure_ascii=False)))
+            typer.echo(_terminal_json(redact(json.dumps(doc, indent=2, ensure_ascii=False))))
         else:
             lines = [
                 f"name:        {doc['name']}",
@@ -1632,7 +1742,7 @@ def drive_ls(
                 if lst.complete
                 else f"listing:     incomplete ({', '.join(lst.incomplete_reasons)})"
             )
-            typer.echo(redact("\n".join(lines)))
+            typer.echo("\n".join(safe_text(redact(line)) for line in lines))
         if src.fatal is not None:
             raise typer.Exit(EXIT_FATAL)
         if not lst.complete:

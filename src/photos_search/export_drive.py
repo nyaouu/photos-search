@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -72,6 +73,48 @@ Entry = dict[str, Any]
 
 class _UnsafePath(Exception):
     """A path failed the containment guard (DESIGN §10.4); nothing was touched."""
+
+
+LOCK_NAME: Final = ".lock"
+"""``outputs/.drive/.lock``: an exclusive ``flock`` held for each root's export, so the temp
+sweep can never delete another running process's in-flight downloads."""
+
+
+class DriveExportLocked(OSError):
+    """Another photos-search process is exporting Drive files into the same ``outputs``."""
+
+
+@contextlib.contextmanager
+def _export_lock(outputs: Path) -> Iterator[None]:
+    """Non-blocking exclusive lock on ``outputs/.drive/.lock`` (raises ``DriveExportLocked``)."""
+    lock_dir = outputs / DRIVE_MANIFEST_DIR
+    if os.path.islink(lock_dir):
+        raise OSError(errno.ELOOP, f"refusing to use {lock_dir}: it is a symlink")
+    lock_dir.mkdir(exist_ok=True)
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(lock_dir / LOCK_NAME, flags, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DriveExportLocked(
+                errno.EWOULDBLOCK,
+                f"another photos-search process is exporting Google Drive files into "
+                f"{outputs}; wait for it to finish (lock: {lock_dir / LOCK_NAME})",
+            ) from None
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def safe_text(text: str) -> str:
+    """``text`` with every non-printable character (C0/C1 controls, bidi and other format
+    characters, line separators) replaced by ``?``: for Drive names and paths printed to a
+    terminal or a log (never for report values, which are data)."""
+    return "".join(c if c.isprintable() else "?" for c in text)
 
 
 def drive_manifest_path(outputs: Path, root: DriveRoot) -> Path:
@@ -157,9 +200,17 @@ def _load(outputs: Path, root: DriveRoot) -> _Manifest:
         )
         return _Manifest("corrupt")
     out = _Manifest("ok")
+    same_dir: dict[str, bool] = {}
     for key, value in raw.items():
         entry = _parse_entry(value)
         parts = _key_parts(key, root.dir_name) if isinstance(key, str) else None
+        if entry is not None and parts is None and isinstance(key, str):
+            adopted = _case_variant_key(outputs, root, key, same_dir)
+            if adopted != key:
+                parts = _key_parts(adopted, root.dir_name)
+                if parts is not None:
+                    out.entries[adopted] = entry
+                    continue
         if entry is None or parts is None:
             out.ignored += 1
             rel = _safe_rel(key) if isinstance(key, str) else None
@@ -174,6 +225,37 @@ def _load(outputs: Path, root: DriveRoot) -> _Manifest:
             continue
         out.entries[key] = entry
     return out
+
+
+def _case_variant_key(outputs: Path, root: DriveRoot, key: str, cache: dict[str, bool]) -> str:
+    """A key whose root dir differs from ``root.dir_name`` only by case (a Drive root renamed
+    ``Trip`` -> ``trip``) is re-keyed under the new dir name, but only when both names are the
+    SAME directory on disk (case-insensitive APFS). Otherwise the key is returned unchanged
+    (and then rejected)."""
+    rel = _safe_rel(key)
+    if rel is None or len(rel.parts) < 4:
+        return key
+    bucket, drive_dir, old_dir = rel.parts[:3]
+    if (
+        bucket not in _BUCKET_NAMES
+        or drive_dir != DRIVE_EXPORT_DIR
+        or old_dir == root.dir_name
+        or _fold(old_dir) != _fold(root.dir_name)
+    ):
+        return key
+    marker = f"{bucket}/{old_dir}"
+    if marker not in cache:
+        base = outputs / bucket / DRIVE_EXPORT_DIR
+        try:
+            a, b = os.lstat(base / old_dir), os.lstat(base / root.dir_name)
+            cache[marker] = (
+                stat.S_ISDIR(a.st_mode) and not os.path.islink(base) and os.path.samestat(a, b)
+            )
+        except OSError:
+            cache[marker] = False
+    if not cache[marker]:
+        return key
+    return "/".join((bucket, DRIVE_EXPORT_DIR, root.dir_name, *rel.parts[3:]))
 
 
 def read_drive_manifest(outputs: Path, root: DriveRoot) -> dict[str, Any] | None:
@@ -362,7 +444,9 @@ class _RootExporter:
             try:
                 self.guard(base, is_dir=True)
             except _UnsafePath:
-                logger.warning("unsafe export path skipped: %s", base.relative_to(self.outputs))
+                logger.warning(
+                    "unsafe export path skipped: %s", safe_text(str(base.relative_to(self.outputs)))
+                )
                 continue
             for dirpath, _dirnames, filenames in os.walk(base, followlinks=False):
                 for name in filenames:
@@ -377,7 +461,7 @@ class _RootExporter:
                         os.unlink(p)
                         self.c.temp_removed += 1
                     except (OSError, _UnsafePath) as exc:
-                        logger.warning("could not remove temp file %s: %s", p, exc)
+                        logger.warning("could not remove temp file %s: %s", safe_text(str(p)), exc)
 
     # -- placing -------------------------------------------------------------------------------
 
@@ -404,9 +488,18 @@ class _RootExporter:
         self.make_parents(dest)
         tmp = dest.parent / f".{dest.name}.tmp-{os.getpid()}"
         self.guard(tmp)
+        if os.path.lexists(tmp):
+            # Not created by this call (the lock makes a concurrent writer impossible, so it is
+            # left over from an earlier failure): never write through it or delete it here.
+            raise _NotOurs(f"a temporary file already exists: {safe_text(tmp.name)}")
         downloaded = False
+        owned = True  # False when the O_EXCL create found someone else's file
         try:
-            n = downloader.download_to(item, tmp)
+            try:
+                n = downloader.download_to(item, tmp)
+            except FileExistsError:
+                owned = False
+                raise
             if item.size and n != item.size:
                 raise _Mismatch(f"size {n} != {item.size}")
             if item.md5 and _md5_of(tmp) != item.md5.lower():
@@ -423,16 +516,17 @@ class _RootExporter:
             self.new_entries[key] = self.entry_for(item, dest)
         except BaseException as exc:
             renamed = downloaded and not os.path.lexists(tmp)
-            _remove_quietly(tmp)
+            if owned:
+                _remove_quietly(tmp)
             if renamed and key not in self.new_entries:
                 with contextlib.suppress(OSError):
                     self.new_entries[key] = self.entry_for(item, dest)
             if isinstance(exc, _NotOurs):
-                logger.warning("not overwriting %s: %s", key, exc)
+                logger.warning("not overwriting %s: %s", safe_text(key), exc)
                 self.c.failed += 1
                 return False
             if isinstance(exc, _Mismatch):
-                logger.warning("Drive export failed for %s: %s", key, exc)
+                logger.warning("Drive export failed for %s: %s", safe_text(key), exc)
                 self.c.failed += 1
                 return False
             raise
@@ -477,9 +571,33 @@ def export_drive_results(
     outputs.mkdir(parents=True, exist_ok=True)
     if not os.access(outputs, os.W_OK):
         raise PermissionError(f"outputs directory is not writable: {outputs}")
+    with _export_lock(outputs):
+        return _export_locked(
+            results,
+            items,
+            root,
+            outputs,
+            downloader=downloader,
+            listing_complete=listing_complete,
+            mode=mode,
+            prune=prune,
+        )
+
+
+def _export_locked(
+    results: Sequence[ImageResult],
+    items: Mapping[str, DriveItem],
+    root: DriveRoot,
+    outputs: Path,
+    *,
+    downloader: DriveDownloader | None,
+    listing_complete: bool,
+    mode: str,
+    prune: bool,
+) -> DriveExportStats:
     manifest_path = drive_manifest_path(outputs, root)
     ex = _RootExporter(root, outputs, downloader, mode)
-    label = root.dir_name
+    label = safe_text(root.dir_name)
 
     ex.sweep_temps()
     old = _load(outputs, root)
@@ -488,7 +606,7 @@ def export_drive_results(
             "ignored %d invalid entries in %s (never acted on)", old.ignored, manifest_path
         )
     for other in sorted(old.other_dirs):
-        logger.warning("previous exports of %s are kept under %s", label, other)
+        logger.warning("previous exports of %s are kept under %s", label, safe_text(other))
     old_entries = dict(old.entries)
     consumed: set[str] = set()  # old keys moved away or removed
     by_file = _results_by_file(results)
@@ -502,14 +620,18 @@ def export_drive_results(
             continue
         item = items.get(str(r.abs_path))
         key = f"{bucket}/{r.rel_path}"
-        if (
-            item is None
-            or item.skip_reason is not None
-            or not r.rel_path.startswith(prefix)
-            or _key_parts(key, root.dir_name) is None
-            or key in desired
-        ):
-            logger.warning("unsafe export path skipped: %s", key)
+        if item is None or item.skip_reason is not None:
+            logger.warning(
+                "cannot export %s: not a downloadable file of this Drive root", safe_text(key)
+            )
+            ex.c.failed += 1
+            continue
+        if key in desired:
+            logger.warning("cannot export %s: duplicate export path", safe_text(key))
+            ex.c.failed += 1
+            continue
+        if not r.rel_path.startswith(prefix) or _key_parts(key, root.dir_name) is None:
+            logger.warning("unsafe export path skipped: %s", safe_text(key))
             ex.c.failed += 1
             continue
         desired[key] = (item, ex.path_of(key))
@@ -599,9 +721,15 @@ def _place_one(
 ) -> None:
     """DESIGN §11.2 steps 1-5 for one desired export; per-file errors are counted."""
     entry = old_entries.get(key)
+    was_adopted = False
     try:
         ex.guard(dest)
         st = _lstat(dest)
+        if st is not None and (entry is None or not _identity_ok(st, entry)):
+            adopted = _adopt_case_alias(ex, key, item, dest, st, old_entries, consumed)
+            if adopted is not None:
+                entry, was_adopted = adopted, True
+                st = _lstat(dest)
         if st is not None:
             if entry is None or not _identity_ok(st, entry):
                 why = (
@@ -609,12 +737,13 @@ def _place_one(
                     if entry is None
                     else "file was replaced since this tool created it"
                 )
-                logger.warning("not overwriting %s: %s", key, why)
+                logger.warning("not overwriting %s: %s", safe_text(key), why)
                 ex.c.failed += 1
                 return
             if entry["file_id"] == item.file_id and entry["version_key"] == item.version_key:
                 ex.new_entries[key] = entry
-                ex.c.skipped += 1
+                if not was_adopted:
+                    ex.c.skipped += 1
                 return
             if ex.circuit_open:
                 ex.new_entries[key] = entry  # still ours, previous version
@@ -635,8 +764,17 @@ def _place_one(
             ex.guard(dest)
             if os.path.lexists(dest):
                 raise FileExistsError(errno.EEXIST, "destination appeared", str(dest))
-            os.rename(src, dest)
+            # Record first: a rename keeps size, mtime and inode, so an interrupt right after
+            # the rename still leaves a manifest that owns the moved file.
             consumed.add(src_key)
+            ex.new_entries[key] = dict(src_entry)
+            try:
+                os.rename(src, dest)
+            except BaseException:
+                if not _moved_to(src, dest, src_entry):  # it did not happen: undo the record
+                    consumed.discard(src_key)
+                    ex.new_entries.pop(key, None)
+                raise
             ex.new_entries[key] = {**src_entry, **ex.entry_for(item, dest, src_entry["mode"])}
             ex.c.moved += 1
             ex.prune_dirs(src.parent, src_key.split("/", 1)[0])
@@ -647,11 +785,81 @@ def _place_one(
         if _download(ex, key, item, dest, old=None):
             ex.c.created += 1
     except _UnsafePath:
-        logger.warning("unsafe export path skipped: %s", key)
+        logger.warning("unsafe export path skipped: %s", safe_text(key))
         ex.c.failed += 1
     except OSError as exc:
-        logger.warning("export failed for %s: %s", key, redact(str(exc)))
+        logger.warning("export failed for %s: %s", safe_text(key), safe_text(redact(str(exc))))
         ex.c.failed += 1
+
+
+def _moved_to(src: Path, dest: Path, entry: Entry) -> bool:
+    """True when our file (``entry``'s identity) is now at ``dest`` and no longer at ``src``:
+    an interrupt landed after a rename completed."""
+    try:
+        if not _identity_ok(os.lstat(dest), entry):
+            return False
+        if os.path.samefile(src.parent, dest.parent):
+            # Same folder (a case-only rename on a case-insensitive filesystem): compare the
+            # exact directory entry names, since both spellings resolve to the same file.
+            names = os.listdir(dest.parent)
+            return dest.name in names and src.name not in names
+        return not os.path.lexists(src)
+    except OSError:
+        return False
+
+
+def _adopt_case_alias(
+    ex: _RootExporter,
+    key: str,
+    item: DriveItem,
+    dest: Path,
+    st: os.stat_result,
+    old_entries: Mapping[str, Entry],
+    consumed: set[str],
+) -> Entry | None:
+    """A Drive file renamed only by case (``beach.jpg`` -> ``Beach.jpg``) on a
+    case-insensitive filesystem: ``dest`` already IS our old export under the old key. Adopt
+    that entry (same file id, same inode and an untouched identity), rename the file to the new
+    case through a temp name, and record it under the new key. None when there is no such
+    entry (the dest is then not ours)."""
+    for k in sorted(old_entries):
+        e = old_entries[k]
+        if k == key or k in consumed or k in ex.new_entries or e["file_id"] != item.file_id:
+            continue
+        if _fold(k) != _fold(key):
+            continue
+        src = ex.path_of(k)
+        kst = _lstat(src)
+        if kst is None or not _identity_ok(kst, e) or not os.path.samestat(kst, st):
+            continue
+        ex.guard(src)
+        consumed.add(k)
+        adopted: Entry = dict(e)
+        ex.new_entries[key] = adopted
+        try:
+            if src.name != dest.name:
+                tmp = dest.parent / f".{dest.name}.tmp-{os.getpid()}"
+                ex.guard(tmp)
+                if os.path.lexists(tmp):
+                    raise FileExistsError(errno.EEXIST, "temporary file exists", str(tmp))
+                os.rename(src, tmp)
+                try:
+                    os.rename(tmp, dest)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.rename(tmp, src)
+                    raise
+        except BaseException:
+            if src.name != dest.name and not _moved_to(src, dest, e):
+                consumed.discard(k)
+                ex.new_entries.pop(key, None)
+            raise
+        nst = os.lstat(dest)
+        adopted.update(size=nst.st_size, mtime_ns=nst.st_mtime_ns, ino=nst.st_ino)
+        ex.c.moved += 1
+        logger.info("Drive export %s renamed to %s (case change)", safe_text(k), safe_text(key))
+        return adopted
+    return None
 
 
 def _download(
@@ -670,10 +878,12 @@ def _download(
             ex.circuit_open = True
             ex.c.report_only += 1
             logger.warning(
-                "Google Drive: %s; remaining exports of %s skipped", exc.message, ex.root.dir_name
+                "Google Drive: %s; remaining exports of %s skipped",
+                exc.message,
+                safe_text(ex.root.dir_name),
             )
             return False
-        logger.warning("Drive export failed for %s: %s", key, exc.message)
+        logger.warning("Drive export failed for %s: %s", safe_text(key), exc.message)
         ex.c.failed += 1
         return False
 
@@ -706,7 +916,9 @@ def _cleanup(
         if st is None:
             continue  # 1. gone: stop tracking
         if not _identity_ok(st, entry):
-            logger.warning("keeping %s: file was replaced since this tool created it", key)
+            logger.warning(
+                "keeping %s: file was replaced since this tool created it", safe_text(key)
+            )
             continue  # 2. the user's now
         fid = entry["file_id"]
         if fid not in listed_ids:
@@ -728,7 +940,7 @@ def _cleanup(
         logger.warning(
             "keeping %d Drive exports of %s whose file is no longer listed",
             ex.c.kept_missing,
-            ex.root.dir_name,
+            safe_text(ex.root.dir_name),
         )
     if (
         candidates
@@ -739,7 +951,7 @@ def _cleanup(
         logger.warning(
             "Drive export cleanup for %s would remove %d of %d exports; skipped as a safety "
             "measure. Re-run with --prune-exports (or prune_exports = true) to remove them.",
-            ex.root.dir_name,
+            safe_text(ex.root.dir_name),
             len(candidates),
             n_manifest,
         )
@@ -751,18 +963,21 @@ def _cleanup(
         try:
             ex.guard(dest)
             if not _identity_ok(_lstat(dest), entry):
-                logger.warning("not removing %s: file was replaced since this tool created it", key)
+                logger.warning(
+                    "not removing %s: file was replaced since this tool created it",
+                    safe_text(key),
+                )
                 continue
             os.unlink(dest)
             consumed.add(key)
             ex.c.removed += 1
             ex.prune_dirs(dest.parent, key.split("/", 1)[0])
         except _UnsafePath:
-            logger.warning("unsafe export path skipped: %s", key)
+            logger.warning("unsafe export path skipped: %s", safe_text(key))
             ex.c.failed += 1
             ex.new_entries[key] = entry
         except OSError as exc:
-            logger.warning("could not remove stale Drive export %s: %s", key, exc)
+            logger.warning("could not remove stale Drive export %s: %s", safe_text(key), exc)
             ex.new_entries[key] = entry
 
 

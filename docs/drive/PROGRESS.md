@@ -134,3 +134,47 @@ Branch `feat/drive-source`, created from `main` at `b02908d`. Spec: `DRIVE_PROMP
   93% (cli 85, export_drive 87, drive modules 98–100). Local scratch reports are byte-identical
   to the baseline. The `--help` diff against main only adds the "Google Drive" panel. Importing
   `photos_search.cli` loads neither httpx nor dotenv.
+
+## Phase 4: Harden (in progress)
+
+- Commit bd38145 (Phase 3 complete).
+- REVIEW of bd38145:
+  - code-reviewer: 0 blockers, 2 majors, both reproduced in scratch. (1) A case-only rename of a
+    file or root folder on case-insensitive APFS leaves the export untracked for good ("not
+    ours"). (2) A malformed key makes `doctor` exit 1. Also 4 minors (a Ctrl+C between rename
+    and recording the entry, misleading hints, the breaker count, a misleading skip warning).
+    The local-only CLI path was confirmed unchanged against main.
+  - security-reviewer: 0 blockers, 5 minors: an unknown exception escaping `_guard` unredacted;
+    doctor and `DriveConfigError`; a deflate stream of empty blocks stalls the cancel check;
+    terminal escape injection through Drive names in `drive ls`; the EEXIST temp unlink and a
+    concurrent-process temp sweep. Clean: 17 hostile manifest keys deleted nothing outside the
+    root; 30 CLI error paths leaked no key; the inflate caps hold (about 70 MB peak); `.env` is
+    read only from cwd.
+- FIX iteration 2: pipeline-engineer (every cli and export_drive item, plus an outputs lock);
+  drive-engineer (a per-raw-chunk cancel check and compressed-byte caps).
+- test-engineer is running in parallel: the Phase 4 scenario audit (`tests/drive/COVERAGE.md`),
+  a real-model Drive↔local equivalence test, the full secret test, the opt-in live test, and
+  fixes for the weak tests.
+- FIX iteration 2 applied:
+  - pipeline-engineer: case-rename adoption (file and root) via inode and samestat checks;
+    doctor tolerates a malformed key (exit 0); a move is recorded before its rename;
+    context-correct hints; an accurate breaker count; redaction of every exception plus
+    sys/threading excepthooks in Drive commands; `safe_text` for console and log names; unlink
+    only temps this process created; a non-blocking `flock` on `outputs/.drive/.lock`.
+  - drive-engineer: a per-raw-chunk cancel/deadline check and compressed-byte caps.
+- test-engineer (Phases 4–5): all 26 Phase 4 scenarios are now covered end to end through the
+  CLI (48 new scenario tests; mapping in `tests/drive/COVERAGE.md`). Also added:
+  - A real-model Drive↔local equivalence test with identical decisions and byte-identical
+    exports.
+  - A secret test with three keys over success and error paths with `-v`, grepping stdout,
+    stderr, caplog, log files, reports, manifests, and the db/WAL/SHM bytes.
+  - An opt-in `drive_live` test, and fixes for the two weak pipeline tests.
+  - The tests were checked against 8 deliberately broken variants. They surfaced no product
+    bugs, but found and fixed a FakeDrive bug in the test helper.
+  - Known limit: `RedactingFilter` is a second layer that no test can isolate, because messages
+    are already redacted at the source.
+- **Orchestrator verification:** ruff ✔, pyright 0 ✔, **1234 passed / 3 skipped** (personal,
+  drive_live, and a case-sensitive-FS-only test), coverage 93% (export_drive 86, cli 87, other
+  Drive modules 99–100). Integration 18 passed. Doctor exit 0 with no key. The local scratch
+  run is byte-identical to the baseline. No pre-existing test file was modified (conftest only
+  generalizes the opt-in marker skip).

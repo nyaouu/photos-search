@@ -10,6 +10,7 @@ import csv
 import dataclasses
 import io
 import json
+import logging
 import os
 import re
 import subprocess
@@ -85,6 +86,8 @@ class Env:
     fake: FakeDrive
     images: dict[str, bytes]
     clients: list[DriveClient]
+    sleeps: list[float] = dataclasses.field(default_factory=list)
+    """Every backoff delay the clients asked for (no real sleeping)."""
 
     @property
     def outputs(self) -> Path:
@@ -101,19 +104,27 @@ def serve(fake: FakeDrive) -> Iterator[respx.MockRouter]:
         yield router
 
 
-@pytest.fixture
-def env(cli_project: CliProject, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Env:
+def make_env(
+    cli_project: CliProject,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    max_attempts: int = 2,
+    max_backoff_s: float = 1.0,
+) -> Env:
+    """The standard mocked Drive project (also used by ``test_cli_drive_scenarios``)."""
     owner = identity_for_seed(1)
     borderline = FakeIdentity(near(owner.embedding, 0.40, 55), unit_vector(56))
     cli_project.engines = [FakeEngine.with_colors({OWNER: owner, OTHER_B: 3, OTHER_C: borderline})]
     save_image(draw_faces((320, 240), [(OWNER, FACE)]), cli_project.root / "refs" / "me.png")
     monkeypatch.setenv(API_KEY_ENV, KEY)
     clients: list[DriveClient] = []
+    sleeps: list[float] = []
 
     def make_client(lookup: ApiKeyLookup, settings: DriveSettings, stop: threading.Event):
         assert lookup.key is not None
-        fast = dataclasses.replace(settings, max_attempts=2, max_backoff_s=1.0)
-        client = DriveClient(lookup.key, fast, version="test", cancel=stop, sleep=lambda s: None)
+        fast = dataclasses.replace(settings, max_attempts=max_attempts, max_backoff_s=max_backoff_s)
+        client = DriveClient(lookup.key, fast, version="test", cancel=stop, sleep=sleeps.append)
         clients.append(client)
         return client
 
@@ -134,7 +145,12 @@ def env(cli_project: CliProject, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     fake.file(F_OTHER, "other.jpg", SUB, content=images["other"])
     fake.doc(fid("1Doc"), "notes", ROOT)
     fake.file(fid("1Txt"), "readme.txt", ROOT, content=b"text", mime="text/plain")
-    return Env(cli_project, fake, images, clients)
+    return Env(cli_project, fake, images, clients, sleeps)
+
+
+@pytest.fixture
+def env(cli_project: CliProject, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Env:
+    return make_env(cli_project, monkeypatch, tmp_path)
 
 
 def invoke(env: Env, *args: str) -> Any:
@@ -506,37 +522,122 @@ def test_doctor_rows_never_raise(monkeypatch: pytest.MonkeyPatch) -> None:
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("key", [KEY, PLAIN_KEY], ids=["aiza", "plain"])
-def test_key_never_written_or_printed(env: Env, monkeypatch: pytest.MonkeyPatch, key: str) -> None:
-    monkeypatch.setenv(API_KEY_ENV, key)
-    # A retried 500 (DEBUG retry logs with --verbose) and an error body that echoes the key.
-    env.fake.fail("media", F_OTHER, httpx.Response(500, json={"error": {"message": key}}))
-    outputs: list[str] = []
-    r = invoke(env, "run", "--drive", URL, "--verbose")
-    assert r.exit_code == 0, r.output
-    outputs.append(r.output)
-    outputs.append(invoke(env, "match", "--drive", URL, "--verbose").output)
-    outputs.append(invoke(env, "drive", "ls", URL, "--verbose").output)
-    # A fatal error whose body contains the key, with --verbose tracebacks.
+SK_KEY = "sk_test_ABCDEFGH12345678"
+
+
+def _echo(status: int, reason: str, key: str) -> httpx.Response:
+    """A Google-shaped error body that echoes the key everywhere it can."""
     body = {
         "error": {
-            "code": 400,
-            "message": f"API key not valid {key}",
-            "errors": [{"reason": "keyInvalid", "message": f"bad {key}"}],
+            "code": status,
+            "message": f"{reason}: {key}",
+            "errors": [{"reason": reason, "message": f"bad {key}", "domain": key}],
+            "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": key}],
         }
     }
-    env.fake.fail("get", ROOT, httpx.Response(400, json=body))
-    rf = invoke(env, "run", "--drive", URL, "--verbose")
-    assert rf.exit_code == 1, rf.output
-    outputs.append(rf.output)
-    for text in outputs:
+    return httpx.Response(status, json=body, headers={"X-Echo": key})
+
+
+@pytest.mark.parametrize("key", [KEY, PLAIN_KEY, SK_KEY], ids=["aiza", "plain", "sk"])
+def test_key_never_written_or_printed(
+    env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fake_doctor_engine: None,
+    key: str,
+) -> None:
+    """DRIVE_PROMPT §2 rule 3: run, match, drive ls and doctor, success and error paths, with
+    --verbose tracebacks; the key must not appear in any output, log, report, manifest, cache
+    byte, or exception text, and never in a URL."""
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv(API_KEY_ENV, key)
+    texts: list[str] = []
+
+    def call(*args: str, code: int, fake: bool = True) -> None:
+        r = invoke(env, *args) if fake else runner.invoke(app, list(args))
+        assert r.exit_code == code, r.output
+        texts.extend([r.output, r.stderr, repr(r.exception), str(r.exception)])
+
+    # Success paths, each with an error body echoing the key: a retried 500, an item-scope
+    # 403, and a non-Drive exception inside the client (the "unexpected" fetch path).
+    env.fake.fail("media", F_OTHER, _echo(500, "backendError", key))
+    env.fake.fail("media", F_OWNER, _echo(403, "insufficientFilePermissions", key))
+    env.fake.fail("media", F_REVIEW, RuntimeError(f"boom {key}"))
+    call("run", "--drive", URL, "--verbose", code=0)
+    rows = {row["path"]: row for row in csv_rows(env.outputs)}
+    assert rows[f"drive/{DIR}/ceremony/maybe.png"]["error_reason"] == "unexpected"
+    assert rows[f"drive/{DIR}/ceremony/photo1.jpg"]["error_reason"] == "forbidden"
+    call("run", "--drive", URL, "--verbose", code=0)  # completes the failed ones
+    call("match", "--drive", URL, "--verbose", code=0)
+    call("drive", "ls", URL, "--verbose", code=0)
+    call("drive", "ls", URL, "--json", "--verbose", code=0)
+    call("doctor", "--verbose", code=0)
+    # Doctor error paths: invalid key (echoed) and offline (exception text echoes the key).
+    with respx.mock(assert_all_called=False) as bad:
+        bad.route().mock(return_value=_echo(400, "keyInvalid", key))
+        call("doctor", "--verbose", code=0, fake=False)
+    with respx.mock(assert_all_called=False) as offline:
+        offline.route().mock(side_effect=httpx.ConnectError(f"no route {key}"))
+        call("doctor", "--verbose", code=0, fake=False)
+    # Fatal paths with --verbose tracebacks: invalid key (400), a forbidden root (403), fully
+    # offline, and drive ls with an invalid key.
+    env.fake.fail("get", ROOT, _echo(400, "keyInvalid", key))
+    call("run", "--drive", URL, "--verbose", code=1)
+    env.fake.fail("get", ROOT, _echo(403, "insufficientFilePermissions", key))
+    call("run", "--drive", URL, "--verbose", code=1)
+    env.fake.fail("get", ROOT, *[httpx.ConnectError(f"offline {key}")] * 2)
+    call("run", "--drive", URL, "--verbose", code=1)
+    env.fake.fail("get", ROOT, _echo(400, "keyInvalid", key))
+    call("drive", "ls", URL, "--verbose", code=1)
+    # The key goes bad mid-index: breaker, reports written with error rows, exit 1.
+    env.fake.nodes[F_TOP].content = env.images["owner2"] + b"x"  # new version: re-download
+    env.fake.fail("media", F_TOP, _echo(400, "keyInvalid", key))
+    call("run", "--drive", URL, "--verbose", "--workers", "0", code=1)
+    # Offline match that needs a download (report-only).
+    (env.outputs / "matched" / "drive" / DIR / "ceremony" / "photo1.jpg").unlink()
+    with respx.mock(assert_all_called=False) as offline:
+        offline.route().mock(side_effect=httpx.ConnectError(f"offline {key}"))
+        call("match", "--drive", URL, "--verbose", code=0, fake=False)
+
+    # The key was really used (the test is not vacuous), and only in the header.
+    assert env.fake.requests
+    for req in env.fake.requests:
+        assert req.headers.get("x-goog-api-key") == key
+        assert key not in str(req.url) and "key=" not in str(req.url)
+    for text in texts:
         assert key not in text
+    for rec in caplog.records:
+        assert key not in rec.getMessage()
+        assert key not in (rec.exc_text or "")
+        assert key not in (rec.stack_info or "")
+    assert key not in caplog.text
     written = [p for p in env.project.root.rglob("*") if p.is_file()]
+    names = {p.name for p in written}
     assert any(p.suffix == ".log" for p in written)
-    assert any(p.name == f"{ROOT}.json" for p in written)
+    assert {"report.csv", "report.json", f"{ROOT}.json", "index.sqlite3"} <= names
     needle = key.encode()
     for p in written:
-        assert needle not in p.read_bytes(), p
+        data = p.read_bytes()
+        assert needle not in data, p
+        assert key.encode("utf-16-le") not in data, p
+
+
+def test_secret_scan_would_catch_a_leak(env: Env) -> None:
+    """The byte scan above is not blind: a key written to the cache is found in its files."""
+    import sqlite3
+
+    assert invoke(env, "run", "--drive", URL).exit_code == 0
+    conn = sqlite3.connect(env.project.cache_db)
+    try:
+        conn.execute("CREATE TABLE leak (v TEXT)")
+        conn.execute("INSERT INTO leak VALUES (?)", (KEY,))
+        conn.commit()
+        on_disk = b"".join(
+            p.read_bytes() for p in env.project.cache_db.parent.iterdir() if p.is_file()
+        )
+    finally:
+        conn.close()
+    assert KEY.encode() in on_disk
 
 
 # --------------------------------------------------------------------------------------------

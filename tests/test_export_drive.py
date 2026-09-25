@@ -8,6 +8,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -538,3 +539,230 @@ def test_root_rename_keeps_old_tree(outputs: Path) -> None:
     assert st.ignored_entries == 1 and st.created == 1
     assert (outputs / "matched" / "drive" / DIR / "IMG_1.jpg").is_file()
     assert (outputs / "matched" / "drive" / "Trip 2__1RootFol" / "IMG_1.jpg").is_file()
+
+
+# --------------------------------------------------------------------------------------------
+# Review iteration 2: case-only renames, interrupt between rename and record, temp ownership
+# --------------------------------------------------------------------------------------------
+
+
+def _case_insensitive(where: Path) -> bool:
+    where.mkdir(parents=True, exist_ok=True)
+    probe = where / "CaseProbe.tmp"
+    probe.write_bytes(b"x")
+    try:
+        return (where / "caseprobe.tmp").exists()
+    finally:
+        probe.unlink()
+
+
+@pytest.fixture
+def ci_outputs(outputs: Path) -> Path:
+    if not _case_insensitive(outputs.parent / "probe"):
+        pytest.skip("the temporary filesystem is case-sensitive")
+    return outputs
+
+
+def test_case_only_file_rename_is_adopted(ci_outputs: Path) -> None:
+    outputs = ci_outputs
+    a = item("a", "day1/beach.jpg")
+    export(outputs, [result(a, MatchStatus.MATCH)], [a], downloader=FakeDownloader())
+    renamed = item("a", "day1/Beach.jpg")
+    dl = FakeDownloader()
+    st = export(outputs, [result(renamed, MatchStatus.MATCH)], [renamed], downloader=dl)
+    assert (st.moved, st.failed, st.created, dl.calls) == (1, 0, 0, [])
+    folder = outputs / "matched" / "drive" / DIR / "day1"
+    assert os.listdir(folder) == ["Beach.jpg"]
+    assert set(manifest(outputs)["entries"]) == {f"matched/drive/{DIR}/day1/Beach.jpg"}
+    st2 = export(outputs, [result(renamed, MatchStatus.MATCH)], [renamed], downloader=dl)
+    assert (st2.skipped, st2.failed, dl.calls) == (1, 0, [])
+    # A later version is replaced normally under the new key.
+    v2 = item("a", "day1/Beach.jpg", version=2)
+    st3 = export(
+        outputs, [result(v2, MatchStatus.MATCH)], [v2], downloader=FakeDownloader({a.file_id: 2})
+    )
+    assert st3.replaced == 1 and temps(outputs) == []
+
+
+def test_case_only_rename_with_new_version(ci_outputs: Path) -> None:
+    outputs = ci_outputs
+    a = item("a", "beach.jpg")
+    export(outputs, [result(a, MatchStatus.MATCH)], [a], downloader=FakeDownloader())
+    v2 = item("a", "BEACH.jpg", version=2)
+    st = export(
+        outputs, [result(v2, MatchStatus.MATCH)], [v2], downloader=FakeDownloader({a.file_id: 2})
+    )
+    assert (st.moved, st.replaced, st.failed) == (1, 1, 0)
+    dest = outputs / "matched" / "drive" / DIR / "BEACH.jpg"
+    assert dest.read_bytes() == content_of(a.file_id, 2)
+    assert os.listdir(dest.parent) == ["BEACH.jpg"]
+
+
+def test_case_alias_of_another_file_is_not_adopted(ci_outputs: Path) -> None:
+    outputs = ci_outputs
+    a = item("a", "beach.jpg")
+    export(outputs, [result(a, MatchStatus.MATCH)], [a], downloader=FakeDownloader())
+    other = item("z", "Beach.jpg")  # a different Drive file whose name folds the same
+    st = export(outputs, [result(other, MatchStatus.MATCH)], [other], downloader=FakeDownloader())
+    assert st.failed == 1 and st.moved == 0
+    assert (outputs / "matched" / "drive" / DIR / "beach.jpg").read_bytes() == content_of(a.file_id)
+
+
+def test_case_only_root_rename_is_adopted(ci_outputs: Path) -> None:
+    outputs = ci_outputs
+    a = item("a", "IMG_1.jpg")
+    export(outputs, [result(a, MatchStatus.MATCH)], [a], downloader=FakeDownloader())
+    lower = DriveRoot(ROOT_ID, LinkKind.FOLDER, "trip", DIR.lower(), None, "u")
+    a2 = item("a", "IMG_1.jpg", root=lower)
+    dl = FakeDownloader()
+    st = export(outputs, [result(a2, MatchStatus.MATCH)], [a2], downloader=dl, root=lower)
+    assert (st.skipped, st.failed, st.ignored_entries, dl.calls) == (1, 0, 0, [])
+    assert set(manifest(outputs, lower)["entries"]) == {f"matched/drive/{DIR.lower()}/IMG_1.jpg"}
+    # Cleanup still works under the new case.
+    st2 = export(outputs, [result(a2, MatchStatus.NO_MATCH)], [a2], downloader=dl, root=lower)
+    assert st2.removed == 1
+
+
+def test_case_variant_root_dir_elsewhere_is_rejected(outputs: Path) -> None:
+    """A manifest key under a dir that folds equal but is a DIFFERENT directory is ignored."""
+    if _case_insensitive(outputs.parent / "probe"):
+        pytest.skip("needs a case-sensitive filesystem")
+    a = item("a", "IMG_1.jpg")
+    lower = DriveRoot(ROOT_ID, LinkKind.FOLDER, "trip", DIR.lower(), None, "u")
+    (outputs / "matched" / "drive" / DIR.lower()).mkdir(parents=True)
+    victim = outputs / "matched" / "drive" / DIR / "IMG_1.jpg"
+    victim.parent.mkdir(parents=True)
+    victim.write_bytes(b"not ours")
+    st = victim.lstat()
+    path = drive_manifest_path(outputs, lower)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "file_id": a.file_id,
+        "version_key": a.version_key,
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "ino": st.st_ino,
+        "mode": "copy",
+    }
+    doc = {"version": 1, "root_id": ROOT_ID, "entries": {f"matched/drive/{DIR}/IMG_1.jpg": entry}}
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    a2 = item("a", "IMG_1.jpg", root=lower)
+    res = export(outputs, [result(a2, MatchStatus.NO_MATCH)], [a2], downloader=None, root=lower)
+    assert res.ignored_entries == 1 and victim.read_bytes() == b"not ours"
+
+
+def test_interrupt_right_after_move_rename_keeps_ownership(
+    outputs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import photos_search.export_drive as ed
+
+    a = item("a", "old/IMG_1.jpg")
+    export(outputs, [result(a, MatchStatus.MATCH)], [a], downloader=FakeDownloader())
+    moved = item("a", "new/IMG_1.jpg")
+    real_rename = os.rename
+
+    def rename_then_interrupt(src: Any, dst: Any) -> None:
+        real_rename(src, dst)
+        raise KeyboardInterrupt  # after the rename, before anything else runs
+
+    monkeypatch.setattr(ed.os, "rename", rename_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        export(outputs, [result(moved, MatchStatus.MATCH)], [moved], downloader=None)
+    monkeypatch.setattr(ed.os, "rename", real_rename)
+    new_key = f"matched/drive/{DIR}/new/IMG_1.jpg"
+    assert (outputs / new_key).is_file()
+    assert set(manifest(outputs)["entries"]) == {new_key}
+    dl = FakeDownloader()
+    st = export(outputs, [result(moved, MatchStatus.MATCH)], [moved], downloader=dl)
+    assert (st.skipped, st.failed, dl.calls) == (1, 0, [])
+
+
+def test_foreign_temp_from_o_excl_race_is_never_deleted(outputs: Path) -> None:
+    a = item("a", "IMG_1.jpg")
+    dl = FakeDownloader()
+
+    def race(it: DriveItem, dest: Path) -> None:
+        dest.write_bytes(b"someone else's file")  # appears between our check and O_EXCL
+
+    dl.before = race
+    st = export(outputs, [result(a, MatchStatus.MATCH)], [a], downloader=dl)
+    assert st.failed == 1
+    tmp = outputs / "matched" / "drive" / DIR / f".IMG_1.jpg.tmp-{os.getpid()}"
+    assert tmp.read_bytes() == b"someone else's file"
+    assert not (outputs / "matched" / "drive" / DIR / "IMG_1.jpg").exists()
+
+
+def test_export_lock_blocks_a_concurrent_export(outputs: Path) -> None:
+    import fcntl
+
+    from photos_search.export_drive import DriveExportLocked
+
+    a = item("a", "IMG_1.jpg")
+    base = outputs / "matched" / "drive" / DIR
+    base.mkdir(parents=True)
+    inflight = base / ".IMG_9.jpg.tmp-424242"  # another process's download in progress
+    inflight.write_bytes(b"partial")
+    lock_path = outputs / ".drive" / ".lock"
+    lock_path.parent.mkdir(parents=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(DriveExportLocked, match="another photos-search process"):
+            export(outputs, [result(a, MatchStatus.MATCH)], [a], downloader=FakeDownloader())
+        assert inflight.read_bytes() == b"partial"
+    finally:
+        os.close(fd)
+    st = export(outputs, [result(a, MatchStatus.MATCH)], [a], downloader=FakeDownloader())
+    assert st.created == 1 and st.temp_removed == 1  # the lock is free: an orphan now
+
+
+def test_messages_for_non_exportable_results(
+    outputs: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    a = item("a", "IMG_1.jpg")
+    skip = item("s", "big.jpg", skip=SkipReason.TOO_LARGE)
+    res = [result(a, MatchStatus.MATCH), result(skip, MatchStatus.MATCH)]
+    ghost = ImageResult(
+        f"drive/{DIR}/ghost.jpg", Path("drive:" + fid("g")), MatchStatus.MATCH, 0.9, 1, None
+    )
+    with caplog.at_level("WARNING"):
+        st = export(outputs, [*res, ghost], [a, skip], downloader=FakeDownloader())
+    assert (st.created, st.failed) == (1, 2)
+    assert caplog.text.count("not a downloadable file of this Drive root") == 2
+    assert "unsafe export path" not in caplog.text
+
+
+def test_safe_text_replaces_controls() -> None:
+    from photos_search.export_drive import safe_text
+
+    assert safe_text("a\x1b]0;x\x07b‮c\u0085ทะเล 😀") == "a?]0;x?b?c?ทะเล 😀"
+
+
+def test_control_characters_never_reach_logs(
+    outputs: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    a = item("a", "IMG_1.jpg")
+    evil = ImageResult(
+        "drive/Other\x1b]0;pwn\x07/x.jpg", Path(a.source_id), MatchStatus.MATCH, 0.9, 1, None
+    )
+    with caplog.at_level("INFO"):
+        export(outputs, [evil], [a], downloader=FakeDownloader())
+    assert "\x1b" not in caplog.text and "\x07" not in caplog.text
+
+
+def test_case_variant_root_dir_must_be_the_same_directory(
+    outputs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Adoption needs BOTH names to be one directory: when ``samestat`` says otherwise (as on a
+    case-sensitive filesystem) every old entry is ignored and never acted on."""
+    import photos_search.export_drive as ed
+
+    a = item("a", "IMG_1.jpg")
+    export(outputs, [result(a, MatchStatus.MATCH)], [a], downloader=FakeDownloader())
+    lower = DriveRoot(ROOT_ID, LinkKind.FOLDER, "trip", DIR.lower(), None, "u")
+    (outputs / "matched" / "drive" / DIR.lower()).mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(ed.os.path, "samestat", lambda x, y: False)
+    a2 = item("a", "IMG_1.jpg", root=lower)
+    st = export(outputs, [result(a2, MatchStatus.NO_MATCH)], [a2], downloader=None, root=lower)
+    assert st.ignored_entries == 1 and st.removed == 0
+    assert (outputs / "matched" / "drive" / DIR / "IMG_1.jpg").is_file()

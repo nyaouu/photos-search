@@ -832,16 +832,28 @@ class DriveClient:
         """Body bytes read with ``iter_raw`` (httpx never decodes them). An uncompressed body
         is passed through; one ``gzip``/``deflate`` layer is inflated with a capped
         ``decompressobj`` that stops once more than ``limit`` bytes were produced, so a
-        compression bomb never materializes. Other or chained encodings: ``bad_response``."""
+        compression bomb never materializes. Other or chained encodings: ``bad_response``.
+
+        Once per RAW chunk (whether or not anything is yielded): the cancel event, the wall
+        deadline (``2 x timeout_s``, ``timeout`` retry) and a cap of ``limit`` compressed bytes
+        (``bad_response``), so a stream that inflates to nothing cannot hang the read."""
         codings = self._codings(resp)
-        if not codings:
-            yield from resp.iter_raw(CHUNK_BYTES)
-            return
-        if len(codings) != 1 or codings[0] not in _DECODERS:
+        if codings and (len(codings) != 1 or codings[0] not in _DECODERS):
             raise make_error(R.BAD_RESPONSE, MSG_ENCODING)
-        inflater = zlib.decompressobj(_DECODERS[codings[0]])
+        inflater = zlib.decompressobj(_DECODERS[codings[0]]) if codings else None
+        deadline = time.monotonic() + 2 * self._settings.timeout_s
+        received = 0
         produced = 0
         for chunk in resp.iter_raw(CHUNK_BYTES):
+            self._check_cancel()
+            if time.monotonic() > deadline:
+                raise _Retry(make_error(R.TIMEOUT))
+            received += len(chunk)
+            if received > limit:
+                raise make_error(R.BAD_RESPONSE)
+            if inflater is None:
+                yield chunk
+                continue
             data = chunk
             while data:
                 out = inflater.decompress(data, limit - produced + 1)
@@ -854,25 +866,23 @@ class DriveClient:
 
     def _read_limited(self, resp: httpx.Response, limit: int) -> bytes:
         """At most ``limit`` bytes of an error body; anything unreadable gives b"" (the
-        status code alone then classifies the error)."""
+        status code alone then classifies the error). Cancellation still propagates."""
         buf = bytearray()
         try:
             for chunk in self._iter_body(resp, limit):
                 buf += chunk
                 if len(buf) >= limit:
                     break
+        except DriveCancelled:
+            raise
         except (DriveError, httpx.HTTPError, httpx.StreamError, zlib.error):
             return bytes(buf[:limit]) if not self._codings(resp) else b""
         return bytes(buf[:limit])
 
     def _read_json(self, resp: httpx.Response) -> Any:
-        deadline = time.monotonic() + 2 * self._settings.timeout_s
         limit = MAX_JSON_BYTES
         buf = bytearray()
         for chunk in self._iter_body(resp, limit):
-            self._check_cancel()
-            if time.monotonic() > deadline:
-                raise _Retry(make_error(R.TIMEOUT))
             buf += chunk
             if len(buf) > limit:
                 raise make_error(R.BAD_RESPONSE)

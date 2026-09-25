@@ -509,3 +509,87 @@ def test_max_files_followed_by_folder_is_incomplete(router: respx.MockRouter) ->
     source = _source(router, fake, max_files=1)
     assert len(list(source.discover())) == 1
     assert not source.listing.complete
+
+
+# -- FIX 2: a stream that inflates to nothing cannot hang the read -----------------------------
+
+EMPTY_STORED_BLOCK = b"\x00\x00\x00\xff\xff"  # non-final stored block of length 0
+ZLIB_HEADER = b"\x78\x01"
+
+
+def _empty_blocks(n_chunks: int | None, on_chunk: object = None) -> httpx.SyncByteStream:
+    class _Endless(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield ZLIB_HEADER
+            i = 0
+            while n_chunks is None or i < n_chunks:
+                i += 1
+                if on_chunk is not None:
+                    on_chunk(i)  # type: ignore[operator]
+                yield EMPTY_STORED_BLOCK * 1000
+
+    return _Endless()
+
+
+def test_empty_deflate_blocks_respect_cancel(router: respx.MockRouter) -> None:
+    cancel = threading.Event()
+    client, _ = make_client(cancel=cancel)
+
+    def on_chunk(i: int) -> None:
+        if i == 50:
+            cancel.set()
+        assert i < 10_000, "cancel was never checked"
+
+    router.get(META_URL).mock(
+        return_value=httpx.Response(
+            200, headers={"Content-Encoding": "deflate"}, stream=_empty_blocks(None, on_chunk)
+        )
+    )
+    with pytest.raises(DriveCancelled):
+        client.get_metadata(FILE_ID)
+
+
+def test_empty_deflate_blocks_hit_compressed_cap(
+    router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(drive_client_module, "MAX_JSON_BYTES", 1 * MB)
+    client, _ = make_client()
+    route = router.get(META_URL).mock(
+        side_effect=lambda req: httpx.Response(
+            200, headers={"Content-Encoding": "deflate"}, stream=_empty_blocks(1000)
+        )
+    )
+    with pytest.raises(DriveError) as info:
+        client.get_metadata(FILE_ID)  # 5 MB of compressed bytes, 0 inflated
+    assert info.value.reason is R.BAD_RESPONSE
+    assert route.call_count == 1
+
+
+def test_empty_deflate_blocks_hit_deadline(router: respx.MockRouter) -> None:
+    client, _ = make_client(drive_settings(timeout_s=0.5, max_attempts=1))
+
+    def slow(i: int) -> None:
+        time.sleep(0.005)
+
+    router.get(META_URL).mock(
+        return_value=httpx.Response(
+            200, headers={"Content-Encoding": "deflate"}, stream=_empty_blocks(None, slow)
+        )
+    )
+    start = time.monotonic()
+    with pytest.raises(DriveError) as info:
+        client.get_metadata(FILE_ID)
+    assert info.value.reason is R.TIMEOUT
+    assert time.monotonic() - start < 5
+
+
+def test_error_body_of_empty_blocks_is_bounded(router: respx.MockRouter) -> None:
+    client, _ = make_client()
+    router.get(META_URL).mock(
+        return_value=httpx.Response(
+            404, headers={"Content-Encoding": "deflate"}, stream=_empty_blocks(None)
+        )
+    )
+    with pytest.raises(DriveError) as info:  # stops after 64 KB of compressed bytes
+        client.get_metadata(FILE_ID)
+    assert info.value.reason is R.NOT_FOUND
