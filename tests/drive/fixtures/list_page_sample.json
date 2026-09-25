@@ -1,0 +1,73 @@
+{
+  "nextPageToken": "~!!~AI9FV7Q2exampleTokenPage2",
+  "incompleteSearch": false,
+  "files": [
+    {
+      "id": "1AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+      "name": "IMG_0001.JPG",
+      "mimeType": "image/jpeg",
+      "size": "3481223",
+      "md5Checksum": "9e107d9d372bb6826bd81d3542a419d6",
+      "modifiedTime": "2025-07-14T09:21:33.000Z",
+      "webViewLink": "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz012345/view?usp=drivesdk",
+      "thumbnailLink": "https://lh3.googleusercontent.com/drive-storage/AJQWtBexample=s220",
+      "capabilities": {
+        "canDownload": true
+      },
+      "imageMediaMetadata": {
+        "width": 4032,
+        "height": 3024,
+        "rotation": 0
+      }
+    },
+    {
+      "id": "1ZyXwVuTsRqPoNmLkJiHgFeDcBa987654",
+      "name": "Day 2",
+      "mimeType": "application/vnd.google-apps.folder",
+      "modifiedTime": "2025-07-15T18:02:10.000Z",
+      "resourceKey": "0-AbCdEfGhIjKlMnOpQrSt",
+      "webViewLink": "https://drive.google.com/drive/folders/1ZyXwVuTsRqPoNmLkJiHgFeDcBa987654?resourcekey=0-AbCdEfGhIjKlMnOpQrSt",
+      "capabilities": {
+        "canDownload": true
+      }
+    },
+    {
+      "id": "1NoDownloadExampleId000000000000",
+      "name": "protected.png",
+      "mimeType": "image/png",
+      "size": "912004",
+      "md5Checksum": "e4d909c290d0fb1ca068ffaddf22cbd0",
+      "modifiedTime": "2025-07-15T18:05:00.000Z",
+      "webViewLink": "https://drive.google.com/file/d/1NoDownloadExampleId000000000000/view?usp=drivesdk",
+      "capabilities": {
+        "canDownload": false
+      }
+    },
+    {
+      "id": "1ShortcutIdExample00000000000000",
+      "name": "IMG_0420.HEIC",
+      "mimeType": "application/vnd.google-apps.shortcut",
+      "modifiedTime": "2025-08-01T10:00:00.000Z",
+      "webViewLink": "https://drive.google.com/file/d/1ShortcutIdExample00000000000000/view?usp=drivesdk",
+      "shortcutDetails": {
+        "targetId": "1TargetFileIdExample000000000000",
+        "targetMimeType": "image/heic",
+        "targetResourceKey": "0-TargetKeyExample12345"
+      },
+      "capabilities": {
+        "canDownload": true
+      }
+    },
+    {
+      "id": "1GoogleDocIdExample0000000000000",
+      "name": "Trip notes",
+      "mimeType": "application/vnd.google-apps.document",
+      "size": "1024",
+      "modifiedTime": "2025-06-30T12:00:00.000Z",
+      "webViewLink": "https://docs.google.com/document/d/1GoogleDocIdExample0000000000000/edit?usp=drivesdk",
+      "capabilities": {
+        "canDownload": true
+      }
+    }
+  ]
+}

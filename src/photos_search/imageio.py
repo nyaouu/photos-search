@@ -5,30 +5,33 @@ WebP, BMP, HEIC/HEIF (pillow-heif), AVIF/AVIFS, TIFF (``.tif .tiff``) and GIF. F
 from the file content, not the extension. Multi-frame files (GIF, AVIFS, multi-page TIFF, MPO)
 always decode frame 0 only; other frames are never loaded.
 
-``decode_image`` never raises for a bad file: it returns a ``DecodeFailure``. Any change to the
-decoded output (orientation, draft policy, resize filter, colour conversion) requires bumping
-``engine.PIPELINE_VERSION``.
+``decode_image`` never raises for a bad file: it returns a ``DecodeFailure``. ``decode_bytes`` does
+the same for in-memory data (Drive source) and runs exactly the same decode statements. Any
+change to the decoded output (orientation, draft policy, resize filter, colour conversion)
+requires bumping ``engine.PIPELINE_VERSION``.
 """
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import cv2
 import numpy as np
 import pillow_heif
-from PIL import Image, ImageCms, ImageOps
+from PIL import Image, ImageCms, ImageOps, UnidentifiedImageError
 
 from photos_search.types import DecodedImage, DecodeFailure, DecodeResult, ImageRecord, UInt8Array
 
 __all__ = [
     "IMAGE_EXTENSIONS",
     "MAX_IMAGE_PIXELS",
+    "decode_bytes",
     "decode_image",
     "is_image_file",
     "iter_images",
@@ -208,13 +211,22 @@ def _to_rgb_array(img: Image.Image, *, keyed_transparency: bool = False) -> UInt
     return np.asarray(img.convert("RGB"), dtype=np.uint8)
 
 
-def _decode(path: Path, max_side: int) -> tuple[UInt8Array, float, int, int]:
-    """Decode ``path`` to (BGR image, scale, orig_w, orig_h). Raises on any problem."""
+def _check_max_side(max_side: int) -> None:
     if max_side < 1:
         raise ValueError(f"max_side must be >= 1, got {max_side}")
-    if path.stat().st_size == 0:
+
+
+def _decode_opened(
+    open_fn: Callable[[], Image.Image], n_bytes: int, suffix: str, max_side: int
+) -> tuple[UInt8Array, float, int, int]:
+    """Shared decode core. ``suffix`` is lower-cased and drives the MPO draft rule.
+
+    Returns (BGR image, scale, orig_w, orig_h). Raises on any problem.
+    """
+    _check_max_side(max_side)
+    if n_bytes == 0:
         raise ValueError("empty file")
-    with Image.open(path) as img:
+    with open_fn() as img:
         fmt = img.format
         if fmt in _MULTI_FRAME_FORMATS:
             img.seek(0)  # deterministic: first frame / page / primary image only
@@ -226,9 +238,7 @@ def _decode(path: Path, max_side: int) -> tuple[UInt8Array, float, int, int]:
         raw_long = max(raw_w, raw_h)
 
         drafted = False
-        can_draft = fmt == "JPEG" or (
-            fmt == "MPO" and path.suffix.lower() not in _LEGACY_NO_DRAFT_SUFFIXES
-        )
+        can_draft = fmt == "JPEG" or (fmt == "MPO" and suffix not in _LEGACY_NO_DRAFT_SUFFIXES)
         if can_draft and raw_long >= 2 * max_side:
             # Reduced DCT decode (1/2, 1/4, 1/8) that keeps both sides >= the target size.
             s = max_side / raw_long
@@ -266,13 +276,64 @@ def _decode(path: Path, max_side: int) -> tuple[UInt8Array, float, int, int]:
     return bgr, min(1.0, scale), orig_w, orig_h
 
 
+def _decode(path: Path, max_side: int) -> tuple[UInt8Array, float, int, int]:
+    """Decode the file at ``path`` (opened by path, never read into memory first)."""
+    _check_max_side(max_side)
+    return _decode_opened(
+        lambda: Image.open(path), path.stat().st_size, path.suffix.lower(), max_side
+    )
+
+
+def _decode_data(
+    record: ImageRecord, data: bytes, max_side: int, suffix: str | None
+) -> tuple[UInt8Array, float, int, int]:
+    """Decode in-memory ``data`` for ``record``; same statements as ``_decode``."""
+    _check_max_side(max_side)
+    sfx = (suffix if suffix is not None else PurePosixPath(record.rel_path).suffix).lower()
+
+    def open_fn() -> Image.Image:
+        try:
+            return Image.open(io.BytesIO(data))
+        except UnidentifiedImageError:
+            # Pillow names a path source by its filename but a file object by its repr (with a
+            # memory address); name the record path instead, exactly as the path-based open does.
+            raise UnidentifiedImageError(
+                f"cannot identify image file {os.fspath(record.path)!r}"
+            ) from None
+
+    return _decode_opened(open_fn, len(data), sfx, max_side)
+
+
+def _failure(record: ImageRecord, exc: Exception) -> DecodeFailure:
+    msg = str(exc).strip() or "decode failed"
+    return DecodeFailure(record=record, error=f"{type(exc).__name__}: {msg}"[:500])
+
+
 def decode_image(record: ImageRecord, max_side: int) -> DecodeResult:
     """Decode an image record; never raises (except KeyboardInterrupt / SystemExit)."""
     try:
         image, scale, orig_w, orig_h = _decode(record.path, max_side)
     except Exception as exc:
-        msg = str(exc).strip() or "decode failed"
-        return DecodeFailure(record=record, error=f"{type(exc).__name__}: {msg}"[:500])
+        return _failure(record, exc)
+    return DecodedImage(
+        record=record, image=image, scale=scale, orig_width=orig_w, orig_height=orig_h
+    )
+
+
+def decode_bytes(
+    record: ImageRecord, data: bytes, max_side: int, *, suffix: str | None = None
+) -> DecodeResult:
+    """``decode_image`` for in-memory ``data``; never raises (except KeyboardInterrupt /
+    SystemExit).
+
+    ``suffix`` (default: the suffix of ``record.rel_path``) is lower-cased and drives the MPO
+    draft rule exactly like the file suffix does for ``decode_image``. Empty ``data`` gives
+    ``DecodeFailure("ValueError: empty file")``.
+    """
+    try:
+        image, scale, orig_w, orig_h = _decode_data(record, data, max_side, suffix)
+    except Exception as exc:
+        return _failure(record, exc)
     return DecodedImage(
         record=record, image=image, scale=scale, orig_width=orig_w, orig_height=orig_h
     )

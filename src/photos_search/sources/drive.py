@@ -1,0 +1,676 @@
+"""One public Google Drive root as a ``Source`` (DESIGN §4.2, §9, §19; ADR-033, ADR-036).
+
+``resolve_link`` turns a parsed link into the root's metadata (a shortcut root resolves to its
+target once). ``DriveSource`` lists the root breadth-first (visited set, file-id dedupe,
+shortcuts, depth and file limits, every page of every folder), names children with the
+sanitizer, yields image candidates as ``SourceItem``s, and provides the pipeline ``fetch`` hook
+(every ``DriveError`` becomes a ``FetchError``) and ``download_to`` for exports.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+import threading
+import uuid
+from collections import deque
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import MappingProxyType
+from typing import Final
+
+from photos_search.imageio import is_image_file
+from photos_search.sources.base import (
+    DRIVE_EXPORT_DIR,
+    FOLDER_MIME,
+    INCOMPLETE_SKIP_REASONS,
+    SUPPORTED_IMAGE_MIME_TYPES,
+    DriveCancelled,
+    DriveCircuitOpen,
+    DriveClientProtocol,
+    DriveDownloadError,
+    DriveError,
+    DriveErrorReason,
+    DriveFileMeta,
+    DriveItem,
+    DriveLink,
+    DriveRoot,
+    DriveSettings,
+    ErrorScope,
+    FetchedBlob,
+    FetchError,
+    FetchFn,
+    LinkKind,
+    ListingError,
+    ListingResult,
+    SkippedItem,
+    SkipReason,
+    SourceItem,
+    SourceKind,
+    is_valid_drive_id,
+    redact,
+)
+from photos_search.sources.drive_names import assign_names, collision_key
+from photos_search.types import ImageRecord
+
+__all__ = ["DriveSource", "resolve_link"]
+
+_log = logging.getLogger(__name__)
+
+MSG_GOOGLE_NATIVE_ROOT: Final = "this link points to a Google Docs file, not an image or folder"
+MSG_SHORTCUT_ROOT: Final = "this link is a shortcut that does not point to a usable file or folder"
+
+
+def _rescope(error: DriveError, scope: ErrorScope) -> DriveError:
+    """The same error with ``scope`` (ITEM errors only; RUN errors and cancel keep theirs)."""
+    if error.scope is not ErrorScope.ITEM or isinstance(error, DriveCancelled | DriveCircuitOpen):
+        return error
+    return type(error)(error.reason, error.message, status=error.status, scope=scope)
+
+
+def resolve_link(client: DriveClientProtocol, link: DriveLink, /) -> DriveFileMeta:
+    """``files.get`` on the link id with the link's resource key; a shortcut resolves once to
+    its target (the target's key is kept in ``resource_key``). 404/403 on the root raise
+    ``DriveAccessError(scope=ROOT)``; key problems propagate; a Google-native root raises a
+    ROOT-scope ``DriveError``."""
+    try:
+        meta = client.get_metadata(link.file_id, resource_keys=link.resource_keys)
+    except DriveError as exc:
+        raise _rescope(exc, ErrorScope.ROOT) from None
+    if meta.is_shortcut:
+        target = meta.shortcut_target_id
+        if not target or not is_valid_drive_id(target):
+            raise DriveError(
+                DriveErrorReason.BAD_RESPONSE, MSG_SHORTCUT_ROOT, scope=ErrorScope.ROOT
+            )
+        target_rk = meta.shortcut_target_resource_key
+        try:
+            meta = client.get_metadata(
+                target, resource_keys={target: target_rk} if target_rk else None
+            )
+        except DriveError as exc:
+            raise _rescope(exc, ErrorScope.ROOT) from None
+        if meta.is_shortcut:
+            raise DriveError(
+                DriveErrorReason.BAD_RESPONSE, MSG_SHORTCUT_ROOT, scope=ErrorScope.ROOT
+            )
+        if meta.resource_key is None and target_rk:
+            meta = dataclasses.replace(meta, resource_key=target_rk)
+    elif meta.resource_key is None and link.resource_key and meta.id == link.file_id:
+        meta = dataclasses.replace(meta, resource_key=link.resource_key)
+    if meta.is_google_native:
+        raise DriveError(
+            DriveErrorReason.BAD_REQUEST, MSG_GOOGLE_NATIVE_ROOT, scope=ErrorScope.ROOT
+        )
+    return meta
+
+
+# --------------------------------------------------------------------------------------------
+# Traversal state
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _Folder:
+    folder_id: str
+    resource_key: str | None
+    raw_parts: tuple[str, ...]
+    sanitized_parts: tuple[str, ...]
+    depth: int
+    ancestors: frozenset[str]
+
+    @property
+    def drive_path(self) -> str:
+        return "/".join(self.raw_parts)
+
+
+@dataclass(slots=True)
+class _Listing:
+    """Mutable counters of one ``discover()``; frozen into a ``ListingResult`` at the end."""
+
+    listing_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    n_folders: int = 0
+    n_entries: int = 0
+    n_images: int = 0
+    total_image_bytes: int = 0
+    skipped: list[SkippedItem] = field(default_factory=list)
+    errors: list[ListingError] = field(default_factory=list)
+    incomplete_search: bool = False
+    interrupted: bool = False
+    stopped_by: DriveError | None = None
+
+    def build(self, settings: DriveSettings) -> ListingResult:
+        reasons: list[str] = []
+        if self.interrupted:
+            reasons.append("interrupted")
+        if self.stopped_by is not None:
+            reasons.append(f"stopped: {self.stopped_by.message}")
+        by_reason: dict[SkipReason, int] = {}
+        for s in self.skipped:
+            by_reason[s.reason] = by_reason.get(s.reason, 0) + 1
+        if SkipReason.MAX_FILES in by_reason:
+            reasons.append(f"max_files limit {settings.max_files}")
+        if SkipReason.DEPTH_LIMIT in by_reason:
+            reasons.append(f"depth limit {settings.max_depth}")
+        n = by_reason.get(SkipReason.FOLDER_ERROR, 0)
+        if n:
+            reasons.append(f"{n} folder error{'s' if n != 1 else ''}")
+        n = by_reason.get(SkipReason.SHORTCUT_UNAVAILABLE, 0)
+        if n:
+            reasons.append(f"{n} shortcut target{'s' if n != 1 else ''} unavailable")
+        if self.incomplete_search:
+            reasons.append("incompleteSearch")
+        if self.errors and not reasons:
+            reasons.append(f"{len(self.errors)} request errors")
+        complete = (
+            not self.interrupted
+            and self.stopped_by is None
+            and not self.incomplete_search
+            and not self.errors
+            and not any(s.reason in INCOMPLETE_SKIP_REASONS for s in self.skipped)
+        )
+        return ListingResult(
+            complete=complete,
+            listing_id=self.listing_id,
+            n_folders=self.n_folders,
+            n_entries=self.n_entries,
+            n_images=self.n_images,
+            total_image_bytes=self.total_image_bytes,
+            skipped=tuple(self.skipped),
+            errors=tuple(self.errors),
+            incomplete_reasons=tuple(redact(r) for r in reasons),
+        )
+
+
+class _Stop(Exception):
+    """Internal: end the traversal early (limit reached or a RUN-scope error)."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Entry:
+    """One classified child of a folder that takes a name."""
+
+    kind: str
+    """``"folder"``, ``"image"`` or ``"skip"`` (a reported skip)."""
+    target_id: str
+    name: str
+    """Raw name used for naming (a shortcut's own name)."""
+    resource_key: str | None
+    meta: DriveFileMeta | None = None
+    shortcut_id: str | None = None
+    skip_reason: SkipReason | None = None
+
+
+# --------------------------------------------------------------------------------------------
+# Source
+# --------------------------------------------------------------------------------------------
+
+
+class DriveSource:
+    """One ``--drive`` root (satisfies ``DriveSourceProtocol``)."""
+
+    def __init__(
+        self,
+        link: DriveLink,
+        client: DriveClientProtocol,
+        settings: DriveSettings,
+        *,
+        root_meta: DriveFileMeta,
+        dir_name: str,
+        cancel: threading.Event | None = None,
+    ) -> None:
+        self._link = link
+        self._client = client
+        self._settings = settings
+        self._root_meta = root_meta
+        self._cancel = cancel if cancel is not None else threading.Event()
+        resource_key = root_meta.resource_key
+        if resource_key is None and link.file_id == root_meta.id:
+            resource_key = link.resource_key
+        self._root = DriveRoot(
+            root_id=root_meta.id,
+            kind=LinkKind.FOLDER if root_meta.is_folder else LinkKind.FILE,
+            name=root_meta.name,
+            dir_name=dir_name,
+            resource_key=resource_key,
+            url=link.canonical_url,
+            drive_id=root_meta.drive_id,
+            link_id=link.file_id if link.file_id != root_meta.id else None,
+        )
+        self._items: dict[str, DriveItem] = {}
+        self._skips: dict[str, DriveItem] = {}
+        self._failures: dict[str, FetchError] = {}
+        self._lock = threading.Lock()
+        self._listing: ListingResult | None = None
+        self._started = False
+        self._fatal: DriveError | None = None
+
+    # -- properties --------------------------------------------------------------------------
+
+    @property
+    def kind(self) -> SourceKind:
+        return SourceKind.DRIVE
+
+    @property
+    def label(self) -> str:
+        return self._root.dir_name
+
+    @property
+    def root(self) -> DriveRoot:
+        return self._root
+
+    @property
+    def listing(self) -> ListingResult:
+        if self._listing is None:
+            raise RuntimeError("listing is not available before discover() has finished")
+        return self._listing
+
+    @property
+    def items(self) -> Mapping[str, DriveItem]:
+        return MappingProxyType(self._items)
+
+    @property
+    def reported_skips(self) -> Mapping[str, DriveItem]:
+        return MappingProxyType(self._skips)
+
+    @property
+    def fetch(self) -> FetchFn:
+        return self._fetch
+
+    @property
+    def fetch_failures(self) -> Mapping[str, FetchError]:
+        with self._lock:
+            return MappingProxyType(dict(self._failures))
+
+    @property
+    def fatal(self) -> DriveError | None:
+        """The first RUN-scope error this source saw (listing or fetch), for the CLI (§19.1)."""
+        with self._lock:
+            return self._fatal
+
+    def __repr__(self) -> str:
+        return f"DriveSource(root_id={self._root.root_id!r}, dir_name={self._root.dir_name!r})"
+
+    # -- discovery ---------------------------------------------------------------------------
+
+    def discover(self) -> Iterator[SourceItem]:
+        if self._started:
+            raise RuntimeError("discover() can be called only once per DriveSource")
+        self._started = True
+        return self._discover()
+
+    def _discover(self) -> Iterator[SourceItem]:
+        st = _Listing()
+        try:
+            if self._root.kind is LinkKind.FILE:
+                yield from self._discover_file(st)
+            else:
+                yield from self._discover_folders(st)
+        except _Stop:
+            pass
+        except BaseException:
+            st.interrupted = True
+            raise
+        finally:
+            self._listing = st.build(self._settings)
+
+    def _note_fatal(self, error: DriveError) -> None:
+        first = error.first if isinstance(error, DriveCircuitOpen) else error
+        with self._lock:
+            if self._fatal is None:
+                self._fatal = first
+
+    def _listing_failure(
+        self, st: _Listing, error: DriveError, folder_id: str, drive_path: str
+    ) -> None:
+        """Record a failed request; a RUN-scope error ends the listing (§19.2)."""
+        st.errors.append(
+            ListingError(folder_id, drive_path, error.reason, error.message, error.status)
+        )
+        if error.scope is ErrorScope.RUN:
+            self._note_fatal(error)
+            st.stopped_by = error
+            _log.warning(redact(f"Google Drive listing of {self.label} stopped: {error.message}"))
+
+    def _check_cancel(self) -> None:
+        if self._cancel.is_set():
+            raise DriveCancelled()
+
+    def _discover_file(self, st: _Listing) -> Iterator[SourceItem]:
+        meta = self._root_meta
+        st.n_entries = 1
+        root = _Folder(meta.id, self._root.resource_key, (), (), 0, frozenset())
+        entries: list[_Entry] = []
+        seen: set[str] = set()
+        self._classify_file(st, root, meta, meta.name, None, self._root.resource_key, entries, seen)
+        yield from self._emit(st, root, entries, deque(), set())
+
+    def _discover_folders(self, st: _Listing) -> Iterator[SourceItem]:
+        root_id = self._root.root_id
+        queue: deque[_Folder] = deque(
+            [_Folder(root_id, self._root.resource_key, (), (), 0, frozenset({root_id}))]
+        )
+        visited: set[str] = {root_id}
+        seen_files: set[str] = set()
+        limit = self._settings.max_files
+        while queue:
+            self._check_cancel()
+            if limit > 0 and st.n_images >= limit:
+                self._max_files(st, queue[0].folder_id, queue[0].drive_path)
+                raise _Stop
+            folder = queue.popleft()
+            children = self._list_folder(st, folder)
+            children.sort(key=lambda m: (collision_key(m.name), m.id))
+            entries: list[_Entry] = []
+            for meta in children:
+                self._check_cancel()
+                if st.stopped_by is not None:
+                    break
+                self._classify(st, folder, meta, entries, visited, seen_files)
+            yield from self._emit(st, folder, entries, queue, visited)
+            if st.stopped_by is not None:
+                raise _Stop
+
+    def _list_folder(self, st: _Listing, folder: _Folder) -> list[DriveFileMeta]:
+        st.n_folders += 1
+        rks = {folder.folder_id: folder.resource_key} if folder.resource_key else None
+        children: list[DriveFileMeta] = []
+        try:
+            for page in self._client.list_children(folder.folder_id, resource_keys=rks):
+                st.n_entries += len(page.files)
+                children.extend(page.files)
+                if page.incomplete_search:
+                    st.incomplete_search = True
+        except DriveCancelled:
+            raise
+        except DriveError as exc:
+            name = folder.raw_parts[-1] if folder.raw_parts else self._root.name
+            st.skipped.append(
+                SkippedItem(
+                    SkipReason.FOLDER_ERROR,
+                    folder.folder_id,
+                    name,
+                    folder.drive_path,
+                    FOLDER_MIME,
+                    None,
+                    exc.message,
+                )
+            )
+            self._listing_failure(st, exc, folder.folder_id, folder.drive_path)
+        return children
+
+    def _skip(
+        self,
+        st: _Listing,
+        folder: _Folder,
+        reason: SkipReason,
+        meta: DriveFileMeta,
+        name: str,
+        detail: str = "",
+    ) -> None:
+        st.skipped.append(
+            SkippedItem(
+                reason,
+                meta.id,
+                name,
+                "/".join((*folder.raw_parts, name)),
+                meta.mime_type,
+                meta.size,
+                redact(detail),
+            )
+        )
+
+    def _classify(
+        self,
+        st: _Listing,
+        folder: _Folder,
+        meta: DriveFileMeta,
+        entries: list[_Entry],
+        visited: set[str],
+        seen_files: set[str],
+    ) -> None:
+        """DESIGN §9 step 5 (first match wins)."""
+        name = meta.name
+        if name.startswith("."):
+            self._skip(st, folder, SkipReason.HIDDEN, meta, name)
+        elif meta.is_folder:
+            self._classify_folder(
+                st, folder, meta, meta.id, name, meta.resource_key, entries, visited
+            )
+        elif meta.is_shortcut:
+            self._classify_shortcut(st, folder, meta, entries, visited, seen_files)
+        else:
+            self._classify_file(
+                st, folder, meta, name, None, meta.resource_key, entries, seen_files
+            )
+
+    def _classify_folder(
+        self,
+        st: _Listing,
+        folder: _Folder,
+        meta: DriveFileMeta,
+        target_id: str,
+        name: str,
+        resource_key: str | None,
+        entries: list[_Entry],
+        visited: set[str],
+        *,
+        via_shortcut: bool = False,
+    ) -> None:
+        if via_shortcut and target_id in folder.ancestors:
+            self._skip(st, folder, SkipReason.SHORTCUT_CYCLE, meta, name)
+        elif target_id in visited:
+            self._skip(st, folder, SkipReason.DUPLICATE, meta, name)
+        elif folder.depth + 1 > self._settings.max_depth:
+            self._skip(st, folder, SkipReason.DEPTH_LIMIT, meta, name)
+        else:
+            visited.add(target_id)
+            entries.append(_Entry("folder", target_id, name, resource_key))
+
+    def _classify_shortcut(
+        self,
+        st: _Listing,
+        folder: _Folder,
+        meta: DriveFileMeta,
+        entries: list[_Entry],
+        visited: set[str],
+        seen_files: set[str],
+    ) -> None:
+        name = meta.name
+        target_id = meta.shortcut_target_id
+        target_rk = meta.shortcut_target_resource_key
+        target_mime = meta.shortcut_target_mime_type or ""
+        path = "/".join((*folder.raw_parts, name))
+        if not target_id or not is_valid_drive_id(target_id):
+            detail = "the shortcut has no valid target"
+            self._skip(st, folder, SkipReason.SHORTCUT_UNAVAILABLE, meta, name, detail)
+            st.errors.append(
+                ListingError(meta.id, path, DriveErrorReason.BAD_RESPONSE, detail, None)
+            )
+            return
+        if target_mime == FOLDER_MIME:
+            self._classify_folder(
+                st, folder, meta, target_id, name, target_rk, entries, visited, via_shortcut=True
+            )
+            return
+        # A file target: skip the cheap cases without a request (equivalent to classifying the
+        # fetched metadata, which has the same MIME type and is named after the shortcut).
+        probe = DriveFileMeta(id=target_id, name=name, mime_type=target_mime)
+        if target_mime and probe.is_google_native:
+            self._skip(st, folder, SkipReason.GOOGLE_NATIVE, meta, name)
+            return
+        if not is_image_file(name) and target_mime not in SUPPORTED_IMAGE_MIME_TYPES:
+            self._skip(st, folder, SkipReason.NOT_IMAGE, meta, name)
+            return
+        if target_id in seen_files:
+            self._skip(st, folder, SkipReason.DUPLICATE, meta, name)
+            return
+        try:
+            target = self._client.get_metadata(
+                target_id, resource_keys={target_id: target_rk} if target_rk else None
+            )
+        except DriveCancelled:
+            raise
+        except DriveError as exc:
+            self._skip(st, folder, SkipReason.SHORTCUT_UNAVAILABLE, meta, name, exc.message)
+            self._listing_failure(st, exc, meta.id, path)
+            return
+        rk = target.resource_key or target_rk
+        if target.is_folder:
+            self._classify_folder(
+                st, folder, meta, target.id, name, rk, entries, visited, via_shortcut=True
+            )
+        elif target.is_shortcut:
+            detail = "the shortcut points to another shortcut"
+            self._skip(st, folder, SkipReason.SHORTCUT_UNAVAILABLE, meta, name, detail)
+            st.errors.append(
+                ListingError(meta.id, path, DriveErrorReason.BAD_RESPONSE, detail, None)
+            )
+        else:
+            self._classify_file(st, folder, target, name, meta.id, rk, entries, seen_files)
+
+    def _classify_file(
+        self,
+        st: _Listing,
+        folder: _Folder,
+        meta: DriveFileMeta,
+        name: str,
+        shortcut_id: str | None,
+        resource_key: str | None,
+        entries: list[_Entry],
+        seen_files: set[str],
+    ) -> None:
+        if meta.is_google_native:
+            self._skip(st, folder, SkipReason.GOOGLE_NATIVE, meta, name)
+        elif not is_image_file(name) and meta.mime_type not in SUPPORTED_IMAGE_MIME_TYPES:
+            self._skip(st, folder, SkipReason.NOT_IMAGE, meta, name)
+        elif meta.id in seen_files:
+            self._skip(st, folder, SkipReason.DUPLICATE, meta, name)
+        else:
+            seen_files.add(meta.id)
+            reason: SkipReason | None = None
+            if meta.can_download is False:
+                reason = SkipReason.CANNOT_DOWNLOAD
+            elif meta.size is not None and meta.size > self._settings.max_file_bytes:
+                reason = SkipReason.TOO_LARGE
+            kind = "image" if reason is None else "skip"
+            entries.append(_Entry(kind, meta.id, name, resource_key, meta, shortcut_id, reason))
+
+    def _max_files(self, st: _Listing, file_id: str, drive_path: str) -> None:
+        name = drive_path.rsplit("/", 1)[-1] if drive_path else self._root.name
+        st.skipped.append(
+            SkippedItem(
+                SkipReason.MAX_FILES,
+                file_id,
+                name,
+                drive_path,
+                detail=f"listing stopped after {self._settings.max_files} images",
+            )
+        )
+
+    def _emit(
+        self,
+        st: _Listing,
+        folder: _Folder,
+        entries: list[_Entry],
+        queue: deque[_Folder],
+        visited: set[str],
+    ) -> Iterator[SourceItem]:
+        """DESIGN §9 steps 6-7: name the entries, enqueue folders, yield images."""
+        names = assign_names([(e.target_id, e.name) for e in entries])
+        limit = self._settings.max_files
+        for entry in entries:
+            final = names[entry.target_id]
+            raw_parts = (*folder.raw_parts, entry.name)
+            if limit > 0 and st.n_images >= limit:
+                self._max_files(st, entry.target_id, "/".join(raw_parts))
+                raise _Stop
+            if entry.kind == "folder":
+                queue.append(
+                    _Folder(
+                        entry.target_id,
+                        entry.resource_key,
+                        raw_parts,
+                        (*folder.sanitized_parts, final),
+                        folder.depth + 1,
+                        folder.ancestors | {entry.target_id},
+                    )
+                )
+                visited.add(entry.target_id)
+                continue
+            meta = entry.meta
+            assert meta is not None
+            item = DriveItem(
+                file_id=meta.id,
+                root_id=self._root.root_id,
+                name=entry.name,
+                drive_path="/".join(raw_parts),
+                rel_path="/".join(
+                    (DRIVE_EXPORT_DIR, self._root.dir_name, *folder.sanitized_parts, final)
+                ),
+                mime_type=meta.mime_type,
+                size=meta.size or 0,
+                md5=meta.md5,
+                modified_time=meta.modified_time or "",
+                resource_key=entry.resource_key,
+                web_link=meta.web_view_link or "",
+                shortcut_id=entry.shortcut_id,
+                skip_reason=entry.skip_reason,
+            )
+            if entry.skip_reason is not None:
+                self._skips[item.source_id] = item
+                self._skip(st, folder, entry.skip_reason, meta, entry.name)
+                continue
+            self._items[item.source_id] = item
+            st.n_images += 1
+            st.total_image_bytes += item.size
+            yield SourceItem(SourceKind.DRIVE, item.to_record(), item)
+
+    # -- content -----------------------------------------------------------------------------
+
+    def _record_failure(self, source_id: str, error: FetchError) -> FetchError:
+        with self._lock:
+            self._failures[source_id] = error
+        return error
+
+    def _fetch(self, record: ImageRecord) -> FetchedBlob:
+        """The pipeline ``FetchFn`` (§4.7, §19.1): every ``DriveError`` becomes a
+        ``FetchError``; ``DriveCircuitOpen`` and cancellation are suppressed (DEBUG)."""
+        source_id = str(record.path)
+        item = self._items.get(source_id)
+        if item is None:
+            raise self._record_failure(
+                source_id,
+                FetchError(DriveErrorReason.BAD_REQUEST, "not part of this Google Drive listing"),
+            )
+        try:
+            return self._client.download_bytes(
+                item.file_id,
+                expected_size=item.expected_size,
+                md5=item.md5,
+                resource_keys=item.resource_keys,
+            )
+        except DriveCircuitOpen as exc:
+            self._note_fatal(exc)
+            error = FetchError(exc.reason, f"not downloaded: {exc.message}", suppressed=True)
+        except DriveCancelled as exc:
+            error = FetchError(exc.reason, exc.message, suppressed=True)
+        except DriveError as exc:
+            if exc.scope is ErrorScope.RUN:
+                self._note_fatal(exc)
+            error = FetchError(exc.reason, exc.message)
+        raise self._record_failure(source_id, error) from None
+
+    def download_to(self, item: DriveItem, dest: Path) -> int:
+        """``DriveDownloader`` for exports: stream ``item`` into ``dest`` (created with
+        ``O_EXCL | O_NOFOLLOW``), verified and fsynced. Raises ``DriveError``."""
+        if item.skip_reason is SkipReason.CANNOT_DOWNLOAD:
+            raise DriveDownloadError(DriveErrorReason.DOWNLOAD_DISABLED)
+        return self._client.download_to(
+            item.file_id,
+            dest,
+            expected_size=item.expected_size,
+            md5=item.md5,
+            resource_keys=item.resource_keys,
+        )

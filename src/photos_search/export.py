@@ -17,6 +17,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from photos_search.matcher import NOT_INDEXED_ERROR
+from photos_search.sources.base import (
+    SOURCE_REPORT_COLUMNS,
+    ReportSources,
+    ReportSourceSummary,
+    RowErrorReason,
+    SourceKind,
+)
 from photos_search.types import REPORT_COLUMNS, ImageResult, MatchStatus
 
 logger = logging.getLogger(__name__)
@@ -574,14 +581,80 @@ def _summary(results: Sequence[ImageResult]) -> dict[str, int]:
     return out
 
 
+def _source_summary(s: ReportSourceSummary) -> dict[str, Any]:
+    """One report.json ``sources`` entry (docs/drive/DESIGN.md §12); no timestamps or ids of a
+    listing, so an unchanged folder reproduces the same bytes."""
+    if s.kind is SourceKind.LOCAL:
+        return {
+            "kind": str(s.kind),
+            "label": s.label,
+            "complete": s.complete,
+            "n_images": s.n_images,
+        }
+    return {
+        "kind": str(s.kind),
+        "label": s.label,
+        "root_id": s.root_id,
+        "url": s.url,
+        "complete": s.complete,
+        "from_cache": s.from_cache,
+        "n_images": s.n_images,
+        "skipped": {k: int(s.skipped[k]) for k in sorted(s.skipped)},
+        "errors": list(s.errors),
+    }
+
+
+def _source_row(result: ImageResult, sources: ReportSources) -> dict[str, Any]:
+    """``to_row()`` plus ``SOURCE_REPORT_COLUMNS`` (after ``error``). Rows without an entry in
+    ``sources.rows`` are local rows."""
+    row = result.to_row()
+    sid = str(result.abs_path)
+    info = sources.rows.get(sid)
+    reason = "" if info is None else info.error_reason
+    if not reason and result.status is MatchStatus.ERROR:
+        reason = (
+            RowErrorReason.NOT_INDEXED
+            if result.error == NOT_INDEXED_ERROR
+            else RowErrorReason.DECODE_FAILED
+        )
+    if info is not None and info.error is not None:
+        row["error"] = info.error
+    row["source_kind"] = str(SourceKind.LOCAL if info is None else info.source_kind)
+    row["source_id"] = sid if info is None else info.source_id
+    row["web_link"] = "" if info is None else info.web_link
+    row["error_reason"] = str(reason)
+    return row
+
+
+def _kind_rank(result: ImageResult, sources: ReportSources) -> int:
+    info = sources.rows.get(str(result.abs_path))
+    return 0 if info is None or info.source_kind is SourceKind.LOCAL else 1
+
+
 def write_reports(
     results: Sequence[ImageResult],
     outputs: Path,
     *,
     model_fingerprint: str,
     settings_summary: Mapping[str, Any],
+    sources: ReportSources | None = None,
 ) -> tuple[Path, Path]:
-    """Sort by rel_path, write report.csv and report.json atomically (§6.4)."""
+    """Sort by rel_path, write report.csv and report.json atomically (§6.4).
+
+    ``sources=None`` (every local-only run) writes today's exact bytes. With ``sources`` (a run
+    with a Drive source, docs/drive/DESIGN.md §12, ADR-027) the CSV gains
+    ``SOURCE_REPORT_COLUMNS``, each JSON row the same four keys after ``error``, and the JSON
+    document a ``"sources"`` list between ``"summary"`` and ``"results"``; rows are ordered by
+    (rel_path, local before Drive, source_id).
+    """
+    if sources is not None:
+        return _write_source_reports(
+            results,
+            outputs,
+            model_fingerprint=model_fingerprint,
+            settings_summary=settings_summary,
+            sources=sources,
+        )
     ordered = sorted(results, key=lambda r: r.rel_path)
     rows = [r.to_row() for r in ordered]
 
@@ -601,12 +674,47 @@ def write_reports(
     }
     json_path = outputs / "report.json"
     json_text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+    return _swap_reports(csv_path, buf.getvalue(), json_path, json_text)
 
+
+def _write_source_reports(
+    results: Sequence[ImageResult],
+    outputs: Path,
+    *,
+    model_fingerprint: str,
+    settings_summary: Mapping[str, Any],
+    sources: ReportSources,
+) -> tuple[Path, Path]:
+    ordered = sorted(results, key=lambda r: (r.rel_path, _kind_rank(r, sources), str(r.abs_path)))
+    rows = [_source_row(r, sources) for r in ordered]
+    columns = (*REPORT_COLUMNS, *SOURCE_REPORT_COLUMNS)
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(columns)
+    for row in rows:
+        writer.writerow(["" if row[c] is None else row[c] for c in columns])
+
+    doc = {
+        "version": REPORT_VERSION,
+        "model_fingerprint": model_fingerprint,
+        "settings": dict(settings_summary),
+        "summary": _summary(ordered),
+        "sources": [_source_summary(s) for s in sources.summaries],
+        "results": rows,
+    }
+    json_text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+    return _swap_reports(outputs / "report.csv", buf.getvalue(), outputs / "report.json", json_text)
+
+
+def _swap_reports(
+    csv_path: Path, csv_text: str, json_path: Path, json_text: str
+) -> tuple[Path, Path]:
     # Write and fsync both temp files first, then swap them in back to back, so an interrupt
     # can't leave a new CSV beside an old JSON (short of a crash between the two renames).
     tmps: list[Path] = []
     try:
-        tmps.append(_write_tmp(csv_path, buf.getvalue()))
+        tmps.append(_write_tmp(csv_path, csv_text))
         tmps.append(_write_tmp(json_path, json_text))
         os.replace(tmps[0], csv_path)
         os.replace(tmps[1], json_path)

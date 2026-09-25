@@ -1,0 +1,13 @@
+{
+  "error": {
+    "errors": [
+      {
+        "domain": "global",
+        "reason": "cannotDownloadFile",
+        "message": "The user does not have sufficient permissions to download this file."
+      }
+    ],
+    "code": 403,
+    "message": "The user does not have sufficient permissions to download this file."
+  }
+}

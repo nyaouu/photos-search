@@ -1232,6 +1232,12 @@ class DriveSourceProtocol(Source, DriveDownloader, Protocol):
         from all sources (disjoint by construction, ADR-035) before building report rows."""
         ...
 
+    @property
+    def fatal(self) -> DriveError | None:
+        """The first RUN-scope error this source saw while listing or fetching, or None
+        (DESIGN §19.1). The CLI uses it for the plain-language summary and exit code 1."""
+        ...
+
 
 @runtime_checkable
 class DriveIndexProtocol(Protocol):

@@ -1,4 +1,7 @@
-"""SQLite (WAL) face cache keyed by (abs_path, size, mtime_ns, model_fingerprint). DESIGN §3."""
+"""SQLite (WAL) face cache keyed by (abs_path, size, mtime_ns, version_key, model_fingerprint).
+
+DESIGN §3; the additive Drive migration (``schema_revision``) is docs/drive/DESIGN.md §6.
+"""
 
 from __future__ import annotations
 
@@ -8,13 +11,25 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator, Sequence
+import unicodedata
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 
+from photos_search.sources.base import (
+    CachedDriveRoot,
+    DriveItem,
+    DriveRoot,
+    LinkKind,
+    ListingResult,
+    SkipReason,
+    drive_source_id,
+    file_id_of,
+    is_drive_source_id,
+)
 from photos_search.types import (
     EMBEDDING_DIM,
     CacheStats,
@@ -28,6 +43,9 @@ from photos_search.types import (
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
+SCHEMA_REVISION = 1
+"""Additive, backward-compatible migrations applied on every open (ADR-025). A stored revision
+greater than this is accepted: revisions only ever add columns and tables."""
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -80,16 +98,61 @@ CREATE TABLE IF NOT EXISTS refs (
 );
 """
 
+# Revision 1 (docs/drive/DESIGN.md §6). Run one statement at a time inside one transaction
+# (``executescript`` would commit implicitly). The ALTER is guarded by PRAGMA table_info.
+_REV1_ADD_VERSION_KEY = "ALTER TABLE images ADD COLUMN version_key TEXT NOT NULL DEFAULT ''"
+_REV1_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS drive_roots (
+    root_id                  TEXT PRIMARY KEY,
+    kind                     TEXT NOT NULL CHECK (kind IN ('folder', 'file')),
+    name                     TEXT NOT NULL,
+    dir_name                 TEXT NOT NULL,
+    resource_key             TEXT,
+    url                      TEXT NOT NULL,
+    link_ids                 TEXT NOT NULL DEFAULT '',
+    drive_id                 TEXT,
+    last_listing_id          TEXT,
+    last_listed_at           REAL,
+    last_complete_listing_id TEXT,
+    last_complete_listing_at REAL
+)""",
+    """CREATE TABLE IF NOT EXISTS drive_items (
+    root_id             TEXT    NOT NULL REFERENCES drive_roots (root_id) ON DELETE CASCADE,
+    file_id             TEXT    NOT NULL,
+    source_id           TEXT    NOT NULL,
+    name                TEXT    NOT NULL,
+    drive_path          TEXT    NOT NULL,
+    rel_path            TEXT    NOT NULL,
+    mime_type           TEXT    NOT NULL,
+    size                INTEGER NOT NULL,
+    md5                 TEXT,
+    modified_time       TEXT    NOT NULL,
+    version_key         TEXT    NOT NULL,
+    resource_key        TEXT,
+    web_link            TEXT    NOT NULL DEFAULT '',
+    skip_reason         TEXT,
+    listing_id          TEXT    NOT NULL,
+    complete_listing_id TEXT,
+    seen_at             REAL    NOT NULL,
+    PRIMARY KEY (root_id, file_id)
+) WITHOUT ROWID""",
+    "CREATE INDEX IF NOT EXISTS drive_items_source ON drive_items (source_id)",
+    "CREATE INDEX IF NOT EXISTS drive_items_listing ON drive_items (root_id, listing_id)",
+    "CREATE INDEX IF NOT EXISTS drive_items_complete ON drive_items (root_id, complete_listing_id)",
+)
+
 _WANT_DDL = (
     "CREATE TEMP TABLE IF NOT EXISTS want ("
     "pos INTEGER PRIMARY KEY, abs_path TEXT NOT NULL, size INTEGER NOT NULL, "
-    "mtime_ns INTEGER NOT NULL)"
+    "mtime_ns INTEGER NOT NULL, version_key TEXT NOT NULL DEFAULT '')"
 )
 
-# Join condition for a fresh row (§3.4); '?' is the current fingerprint.
+# Join condition for a fresh row (§3.4); '?' is the current fingerprint. Local rows and local
+# records both have version_key '' (ADR-025), so local freshness is unchanged.
 _JOIN_IMAGES = (
     "JOIN images ON images.abs_path = want.abs_path AND images.fingerprint = ? "
-    "AND images.size = want.size AND images.mtime_ns = want.mtime_ns"
+    "AND images.size = want.size AND images.mtime_ns = want.mtime_ns "
+    "AND images.version_key = want.version_key"
 )
 _JOIN_REFS = (
     "JOIN refs ON refs.abs_path = want.abs_path AND refs.fingerprint = ? "
@@ -130,6 +193,22 @@ def read_meta(path: Path, key: str) -> str | None:
 
 def _rec_key(r: ImageRecord) -> str:
     return str(r.path)
+
+
+def _casefold_key(name: str) -> str:
+    """``NFC(casefold(NFC(name)))``: the APFS-safe collision key (same as
+    ``drive_names.collision_key``, re-implemented so index.py imports only ``sources.base``)."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
+
+
+_DRIVE_ROOT_COLS = (
+    "root_id, kind, name, dir_name, resource_key, url, link_ids, drive_id, last_listing_id, "
+    "last_listed_at, last_complete_listing_id, last_complete_listing_at"
+)
+_DRIVE_ITEM_COLS = (
+    "file_id, root_id, name, drive_path, rel_path, mime_type, size, md5, modified_time, "
+    "resource_key, web_link, skip_reason, listing_id"
+)
 
 
 class FaceIndex:
@@ -181,6 +260,7 @@ class FaceIndex:
                         f"cache schema version {row[0]} is newer than supported "
                         f"({SCHEMA_VERSION}); run 'photos-search cache clear' or delete {path}"
                     )
+                self._migrate()
                 self._conn.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_fingerprint', ?)",
                     (model_fingerprint,),
@@ -191,6 +271,28 @@ class FaceIndex:
         except BaseException:
             self._conn.close()
             raise
+
+    def _migrate(self) -> None:
+        """Additive migrations up to ``SCHEMA_REVISION`` (ADR-025). Runs inside the open
+        transaction (``BEGIN IMMEDIATE``, so concurrent openers serialize), after the
+        ``schema_version`` refusal. Idempotent: revision check, column guard, IF NOT EXISTS."""
+        c = self._conn
+        try:
+            row = c.execute("SELECT value FROM meta WHERE key = 'schema_revision'").fetchone()
+            revision = 0 if row is None else int(row[0])
+            if revision >= SCHEMA_REVISION:
+                return
+            cols = {str(r[1]) for r in c.execute("PRAGMA table_info(images)").fetchall()}
+            if "version_key" not in cols:
+                c.execute(_REV1_ADD_VERSION_KEY)
+            for stmt in _REV1_DDL:
+                c.execute(stmt)
+            c.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_revision', ?)",
+                (str(SCHEMA_REVISION),),
+            )
+        except (sqlite3.Error, ValueError) as exc:
+            raise CacheError(f"cannot migrate cache {self._path}: {exc}") from exc
 
     # ----------------------------------------------------------------------------- basics
 
@@ -222,8 +324,8 @@ class FaceIndex:
     def _fill_want(self, records: Sequence[ImageRecord]) -> None:
         self._conn.execute("DELETE FROM want")
         self._conn.executemany(
-            "INSERT INTO want (pos, abs_path, size, mtime_ns) VALUES (?, ?, ?, ?)",
-            [(i, _rec_key(r), r.size, r.mtime_ns) for i, r in enumerate(records)],
+            "INSERT INTO want (pos, abs_path, size, mtime_ns, version_key) VALUES (?, ?, ?, ?, ?)",
+            [(i, _rec_key(r), r.size, r.mtime_ns, r.version_key) for i, r in enumerate(records)],
         )
 
     def get_meta(self, key: str) -> str | None:
@@ -268,14 +370,15 @@ class FaceIndex:
                     "DELETE FROM images WHERE abs_path = ? AND fingerprint = ?", (key, self._fp)
                 )
                 cur = self._conn.execute(
-                    "INSERT INTO images (abs_path, rel_path, size, mtime_ns, fingerprint, status, "
-                    "width, height, n_faces, error, scanned_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO images (abs_path, rel_path, size, mtime_ns, version_key, "
+                    "fingerprint, status, width, height, n_faces, error, scanned_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         key,
                         rec.rel_path,
                         rec.size,
                         rec.mtime_ns,
+                        rec.version_key,
                         self._fp,
                         "error" if item.error is not None else "ok",
                         int(item.width),
@@ -436,6 +539,8 @@ class FaceIndex:
     # ----------------------------------------------------------------------------- maintenance
 
     def prune_missing(self, root: Path, present: Sequence[ImageRecord]) -> int:
+        """Delete rows under ``root`` whose path is not in ``present``. The prefix is an absolute
+        path (it starts with ``/``), so ``drive:<id>`` rows can never match (ADR-024)."""
         if not present:
             # An empty scan usually means an unmounted drive or a wrong path, not deletions.
             logger.warning("no images found under %s; cache prune skipped", root)
@@ -506,7 +611,213 @@ class FaceIndex:
                 self._conn.execute("DELETE FROM faces")
                 self._conn.execute("DELETE FROM images")
                 self._conn.execute("DELETE FROM refs")
+                # Other people's Drive file names are personal data too (ADR-025).
+                self._conn.execute("DELETE FROM drive_items")
+                self._conn.execute("DELETE FROM drive_roots")
             self._conn.execute("VACUUM")
+
+    # ----------------------------------------------------------------------------- drive
+
+    def put_drive_items(
+        self, root: DriveRoot, items: Sequence[DriveItem], listing: ListingResult
+    ) -> None:
+        """Upsert the root row and every item (DriveIndexProtocol, DESIGN §6). Never deletes."""
+        if root.kind not in (LinkKind.FOLDER, LinkKind.FILE):
+            raise ValueError(f"a resolved Drive root must be a folder or a file, not {root.kind}")
+        for item in items:
+            if item.root_id != root.root_id:
+                raise ValueError(f"Drive item {item.file_id} belongs to another root")
+        now = time.time()
+        lid = listing.listing_id
+        complete_lid = lid if listing.complete else None
+        complete_at = now if listing.complete else None
+        with self._lock, self._txn():
+            c = self._conn
+            row = c.execute(
+                "SELECT link_ids FROM drive_roots WHERE root_id = ?", (root.root_id,)
+            ).fetchone()
+            link_ids = set(str(row[0]).split()) if row is not None else set()
+            if root.link_id and root.link_id != root.root_id:
+                link_ids.add(root.link_id)
+            c.execute(
+                f"INSERT INTO drive_roots ({_DRIVE_ROOT_COLS}) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (root_id) DO UPDATE SET kind = excluded.kind, "
+                "name = excluded.name, dir_name = excluded.dir_name, "
+                "resource_key = excluded.resource_key, url = excluded.url, "
+                "link_ids = excluded.link_ids, drive_id = excluded.drive_id, "
+                "last_listing_id = excluded.last_listing_id, "
+                "last_listed_at = excluded.last_listed_at, "
+                "last_complete_listing_id = "
+                "COALESCE(excluded.last_complete_listing_id, last_complete_listing_id), "
+                "last_complete_listing_at = "
+                "COALESCE(excluded.last_complete_listing_at, last_complete_listing_at)",
+                (
+                    root.root_id,
+                    str(root.kind),
+                    root.name,
+                    root.dir_name,
+                    root.resource_key,
+                    root.url,
+                    " ".join(sorted(link_ids)),
+                    root.drive_id,
+                    lid,
+                    now,
+                    complete_lid,
+                    complete_at,
+                ),
+            )
+            c.executemany(
+                "INSERT INTO drive_items (root_id, file_id, source_id, name, drive_path, "
+                "rel_path, mime_type, size, md5, modified_time, version_key, resource_key, "
+                "web_link, skip_reason, listing_id, complete_listing_id, seen_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (root_id, file_id) DO UPDATE SET "
+                "source_id = excluded.source_id, name = excluded.name, "
+                "drive_path = excluded.drive_path, rel_path = excluded.rel_path, "
+                "mime_type = excluded.mime_type, size = excluded.size, md5 = excluded.md5, "
+                "modified_time = excluded.modified_time, version_key = excluded.version_key, "
+                "resource_key = excluded.resource_key, web_link = excluded.web_link, "
+                "skip_reason = excluded.skip_reason, listing_id = excluded.listing_id, "
+                "complete_listing_id = "
+                "COALESCE(excluded.complete_listing_id, complete_listing_id), "
+                "seen_at = excluded.seen_at",
+                [
+                    (
+                        root.root_id,
+                        it.file_id,
+                        it.source_id,
+                        it.name,
+                        it.drive_path,
+                        it.rel_path,
+                        it.mime_type,
+                        int(it.size),
+                        it.md5,
+                        it.modified_time,
+                        it.version_key,
+                        it.resource_key,
+                        it.web_link,
+                        None if it.skip_reason is None else str(it.skip_reason),
+                        lid,
+                        complete_lid,
+                        now,
+                    )
+                    for it in items
+                ],
+            )
+
+    def load_drive_root(self, root_id: str) -> CachedDriveRoot | None:
+        """By ``root_id``, else by a link id recorded in ``link_ids`` (lowest root_id wins)."""
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT {_DRIVE_ROOT_COLS} FROM drive_roots WHERE root_id = ?", (root_id,)
+            ).fetchone()
+            by_link = row is None
+            if by_link:
+                row = self._conn.execute(
+                    f"SELECT {_DRIVE_ROOT_COLS} FROM drive_roots "
+                    "WHERE instr(' ' || link_ids || ' ', ' ' || ? || ' ') > 0 "
+                    "ORDER BY root_id LIMIT 1",
+                    (root_id,),
+                ).fetchone()
+        if row is None:
+            return None
+        (rid, kind, name, dir_name, rkey, url, link_ids, drive_id, lid, lat, clid, clat) = row
+        links = sorted(str(link_ids).split())
+        link_id = root_id if by_link else (links[0] if links else None)
+        return CachedDriveRoot(
+            root=DriveRoot(
+                root_id=str(rid),
+                kind=LinkKind(kind),
+                name=str(name),
+                dir_name=str(dir_name),
+                resource_key=rkey,
+                url=str(url),
+                drive_id=drive_id,
+                link_id=link_id,
+            ),
+            last_listing_id=lid,
+            last_listed_at=None if lat is None else float(lat),
+            last_complete_listing_id=clid,
+            last_complete_listing_at=None if clat is None else float(clat),
+        )
+
+    def load_drive_items(self, root_id: str) -> list[DriveItem]:
+        """Merged offline view (DESIGN §6): rows of the last listing plus rows of the last
+        complete listing, one per file id; on a casefold ``rel_path`` collision between two
+        files the last-listing row wins. Sorted by ``rel_path``. [] for an unknown root."""
+        with self._lock, self._txn("DEFERRED"):
+            root = self._conn.execute(
+                "SELECT last_listing_id, last_complete_listing_id FROM drive_roots "
+                "WHERE root_id = ?",
+                (root_id,),
+            ).fetchone()
+            if root is None:
+                return []
+            last_lid, complete_lid = root
+            rows = self._conn.execute(
+                f"SELECT {_DRIVE_ITEM_COLS} FROM drive_items WHERE root_id = ? "
+                "AND (listing_id = ? OR complete_listing_id = ?)",
+                (root_id, last_lid, complete_lid),
+            ).fetchall()
+        # Last-listing rows first, so they claim their rel_path before older-only rows.
+        rows.sort(key=lambda r: (r[12] != last_lid, str(r[4]), str(r[0])))
+        taken: set[str] = set()
+        out: list[DriveItem] = []
+        for fid, rid, name, dpath, rel, mime, size, md5, mtime, rkey, link, skip, _lid in rows:
+            key = _casefold_key(str(rel))
+            if key in taken:
+                continue
+            taken.add(key)
+            out.append(
+                DriveItem(
+                    file_id=str(fid),
+                    root_id=str(rid),
+                    name=str(name),
+                    drive_path=str(dpath),
+                    rel_path=str(rel),
+                    mime_type=str(mime),
+                    size=int(size),
+                    md5=md5,
+                    modified_time=str(mtime),
+                    resource_key=rkey,
+                    web_link=str(link),
+                    skip_reason=None if skip is None else SkipReason(skip),
+                )
+            )
+        out.sort(key=lambda it: (it.rel_path, it.file_id))
+        return out
+
+    def prune_drive_root(self, root_id: str, present_ids: Collection[str]) -> int:
+        """Call only after a complete listing (DriveIndexProtocol). ``present_ids`` are file ids
+        (``drive:<id>`` source ids are accepted too). Returns image rows deleted."""
+        if not present_ids:
+            logger.warning("no Drive items listed for root %s; Drive cache prune skipped", root_id)
+            return 0
+        keep = {file_id_of(i) if is_drive_source_id(i) else i for i in present_ids}
+        deleted = 0
+        with self._lock, self._txn():
+            c = self._conn
+            listed = c.execute(
+                "SELECT file_id FROM drive_items WHERE root_id = ?", (root_id,)
+            ).fetchall()
+            gone = [str(r[0]) for r in listed if str(r[0]) not in keep]
+            if gone:
+                c.executemany(
+                    "DELETE FROM drive_items WHERE root_id = ? AND file_id = ?",
+                    [(root_id, f) for f in gone],
+                )
+            for fid in gone:
+                sid = drive_source_id(fid)
+                still = c.execute(
+                    "SELECT 1 FROM drive_items WHERE source_id = ? LIMIT 1", (sid,)
+                ).fetchone()
+                if still is None:
+                    cur = c.execute("DELETE FROM images WHERE abs_path = ?", (sid,))
+                    deleted += max(0, cur.rowcount)
+        if deleted:
+            logger.info("pruned %d cache rows for Drive files no longer listed", deleted)
+        return deleted
 
     def close(self) -> None:
         with self._lock:
