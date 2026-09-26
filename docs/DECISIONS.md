@@ -879,3 +879,28 @@ depend on argument order.
 **Consequences.** Paths do not depend on flag order. A root's dir name can change only if a
 colliding root is added to or removed from the command (practically never); the old tree is
 then kept, never deleted (ADR-028 amendment).
+
+## ADR-038: Google's anti-automation block is its own error reason (from the live run)
+
+**Status.** Accepted (orchestrator, Phase 7, 2026-09-26).
+
+**Context.** The first live run downloaded all 401 images (713 MB) successfully. About 30 minutes
+later, a second run from the same network needed 13 of those files for export. Every media GET
+returned HTTP 403 with Google's HTML "Sorry..." page ("your computer or network may be sending
+automated queries"). Metadata GETs still returned 200 with `capabilities.canDownload: true`.
+The body is not a JSON error, so the classifier fell back to the status code and reported
+FORBIDDEN ("the item is not shared as 'Anyone with the link'"). That was wrong and misleading:
+the owner would have gone to check the sharing settings.
+
+**Decision.** Add `DriveErrorReason.AUTOMATED_TRAFFIC`: any 403 whose (capped) body contains
+`automated queries`. It is **not** retried (retrying makes the block last longer), it has **RUN**
+scope (the breaker opens, so the remaining files fail fast with no further requests to Google),
+and its plain-language message says to wait and re-run, noting that files already analysed stay
+cached. It uses the `DriveRateLimitError` class. A JSON 403 is classified exactly as before. The
+live HTML page is pinned as a fixture (`tests/drive/fixtures/error_403_automated_traffic_live.html`).
+
+**Consequences.** A blocked run writes its reports, keeps every existing export, and exits 1
+with an accurate message. No partial files are left (verified live: 0 temp files, and the
+manifest had 0 entries). Open: the block is keyed to the network, not the API key, and lasts for
+a period Google does not document. A future option is to stop re-downloading for export
+altogether by keeping the analysed bytes for matched files (see the final report's next steps).

@@ -135,6 +135,7 @@ _REASON_CLASS: Final[Mapping[DriveErrorReason, type[DriveError]]] = {
     R.TRUNCATED: DriveDownloadError,
     R.MD5_MISMATCH: DriveDownloadError,
     R.RATE_LIMITED: DriveRateLimitError,
+    R.AUTOMATED_TRAFFIC: DriveRateLimitError,
     R.SERVER_ERROR: DriveRateLimitError,
     R.NETWORK: DriveNetworkError,
     R.TIMEOUT: DriveNetworkError,
@@ -255,8 +256,18 @@ def _classify_reason(status: int, d: ErrorDetails) -> DriveErrorReason:
     return R.BAD_RESPONSE
 
 
+_AUTOMATED_TRAFFIC_MARKER: Final = b"automated queries"
+"""Text of Google's HTML "Sorry..." block page, served with a 403 (observed live, 2026-09-26)."""
+
+
 def classify_http_error(status: int, body: bytes) -> DriveError:
-    """Map a non-2xx response to a classified ``DriveError`` (plain message, status kept)."""
+    """Map a non-2xx response to a classified ``DriveError`` (plain message, status kept).
+
+    A 403 carrying Google's HTML anti-automation page (not a JSON error) is AUTOMATED_TRAFFIC,
+    not FORBIDDEN: the file is shared fine, but this network is temporarily blocked (ADR-038).
+    """
+    if status == 403 and _AUTOMATED_TRAFFIC_MARKER in body:
+        return make_error(R.AUTOMATED_TRAFFIC, status=status)
     return make_error(_classify_reason(status, parse_error_body(body)), status=status)
 
 
@@ -580,8 +591,12 @@ class DriveClient:
         return n
 
     def validate_key(self) -> KeyCheck:
-        """One ``files.get`` on ``DOCTOR_PROBE_FILE_ID`` (one attempt, 5 s timeout). 404 means
-        the key and API are fine. Never raises for connectivity (§19.3); never trips."""
+        """One ``files.get`` on ``DOCTOR_PROBE_FILE_ID`` (one attempt, 5 s timeout).
+
+        Google checks the key before the file, so a file-level error means the key and the API
+        are fine. Observed live (2026-09-25): a valid key gets 403 ``forbidden`` for id ``"0"``;
+        an invalid key gets 400 with ``API_KEY_INVALID``. 404 ``notFound`` is treated the same.
+        Never raises for connectivity (§19.3); never trips."""
         params = {"fields": "id", "supportsAllDrives": "true"}
         timeout = httpx.Timeout(VALIDATE_TIMEOUT_S, connect=VALIDATE_TIMEOUT_S)
         try:
@@ -601,7 +616,7 @@ class DriveClient:
         except DriveConfigError as exc:
             return KeyCheck(True, "", str(exc.reason), exc.message)
         except DriveError as exc:
-            if exc.reason is R.NOT_FOUND:
+            if exc.reason in (R.NOT_FOUND, R.FORBIDDEN):
                 return KeyCheck(True, "", "ok", "")
             return KeyCheck(True, "", "unknown", exc.message)
         return KeyCheck(True, "", "ok", "")

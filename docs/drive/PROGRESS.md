@@ -178,3 +178,47 @@ Branch `feat/drive-source`, created from `main` at `b02908d`. Spec: `DRIVE_PROMP
   Drive modules 99–100). Integration 18 passed. Doctor exit 0 with no key. The local scratch
   run is byte-identical to the baseline. No pre-existing test file was modified (conftest only
   generalizes the opt-in marker skip).
+
+## Phase 7: Real run (in progress)
+
+- The owner supplied a public folder link and an API key. The key is stored only in the
+  git-ignored `.env` (mode 600). It was pasted in chat, so the owner was advised to restrict it
+  to the Drive API and rotate it after testing.
+- Live checks (DESIGN §17), all GET, key in the header only:
+  - **Key-only listing of a public folder works.** `drive ls` → 1 folder, 401 images, 713.3 MB,
+    0 skipped, 0 errors, listing complete.
+  - **Doctor probe:** a valid key gets **403 `forbidden`** for id `"0"`, not 404. An invalid key
+    gets 400 with `errors[].reason = badRequest` and `details[].reason = API_KEY_INVALID`
+    (classified correctly as `invalid_key`). Fix: `validate_key` treats FORBIDDEN like NOT_FOUND
+    as "ok". Both live bodies are pinned as fixtures (`error_403_forbidden_live.json`,
+    `error_400_invalid_key_live.json`) with tests. Doctor now shows `key check: ok`.
+- docs-writer: README "Google Drive" section, `docs/USAGE.md` Google Drive section, and
+  `.env.example`. The orchestrator cross-checked every documented flag against `--help` and
+  corrected two troubleshooting entries (the export-lock message text; the timeout advice).
+- **Live scratch run (owner approved; real `refs/` read-only, empty scratch inputs, outputs and
+  cache under `.scratch/live/`):**
+  - Cold: 401 images → 12 match, 1 review, 363 no_match, 25 no_face, 0 error. 401 downloaded,
+    0 failed, listing complete. 13 exports created under
+    `matched|_review/drive/วันที่ 1__159QbPg1/`. 135.7 s wall (3.9 img/s end to end; the progress
+    bar showed 6.7 img/s during indexing; download-bound at about 5.3 MB/s). Peak RSS 1.12 GB.
+    Exit 0. perf-engineer's benchmark was running at the same time, so the timings are
+    pessimistic.
+  - Incremental re-run: 0 downloaded, 100% cache hits, 0 exports changed, **1.9 s wall**.
+  - All 13 exported files match Drive's `md5Checksum`. The API key appears in 0 files under
+    `.scratch/live/` (logs, reports, manifest, cache).
+  - The report header has the 4 appended columns. The Thai root folder name is kept in the
+    export path.
+- **Real `outputs/` export (owner chose "Drive only, keep report"):** before the run, `outputs/`
+  was snapshotted (6 files) and `report.*` was backed up. The run was Drive-only (empty scratch
+  inputs, so local export was skipped), with the scratch cache.
+  - Result: **0 created, 13 failed.** Google served its HTML anti-automation page (403,
+    "automated queries") for every media GET, about 30 minutes after the 713 MB cold run.
+    Metadata still returned 200 with `canDownload: true`.
+  - Safety verified: `report.*` restored byte for byte; 5 of the 6 original files have
+    identical hashes (the 6th is `.DS_Store`, rewritten by Finder); 0 temp files; the manifest
+    has 0 entries; nothing else under `outputs/` changed except the new `.drive/` folder.
+  - Bug found: the block page was reported as FORBIDDEN ("not shared"). Fixed by ADR-038, a new
+    reason `AUTOMATED_TRAFFIC` (not retried, RUN scope so the breaker opens, accurate message),
+    with the live HTML fixture and tests. Drive suites: 429 passed.
+  - Process slip (orchestrator): the first export log was shown with some photo file names in
+    it. After that, only counts and redacted lines were shown.

@@ -220,6 +220,7 @@ class DriveErrorReason(StrEnum):
     DOWNLOAD_DISABLED = "download_disabled"
     DOWNLOAD_QUOTA_EXCEEDED = "download_quota_exceeded"
     RATE_LIMITED = "rate_limited"
+    AUTOMATED_TRAFFIC = "automated_traffic"
     SERVER_ERROR = "server_error"
     NETWORK = "network"
     TIMEOUT = "timeout"
@@ -263,6 +264,7 @@ DEFAULT_SCOPES: Final[Mapping[DriveErrorReason, ErrorScope]] = {
     DriveErrorReason.KEY_RESTRICTED: ErrorScope.RUN,
     DriveErrorReason.DAILY_LIMIT: ErrorScope.RUN,
     DriveErrorReason.RATE_LIMITED: ErrorScope.RUN,
+    DriveErrorReason.AUTOMATED_TRAFFIC: ErrorScope.RUN,
     DriveErrorReason.NETWORK: ErrorScope.RUN,
 }
 """Reasons not listed default to ``ErrorScope.ITEM`` (one file). ``rate_limited`` and ``network``
@@ -296,6 +298,11 @@ USER_MESSAGES: Final[Mapping[DriveErrorReason, str]] = {
     DriveErrorReason.DOWNLOAD_DISABLED: "the owner has disabled downloads for this file",
     DriveErrorReason.DOWNLOAD_QUOTA_EXCEEDED: (
         "Google's download quota for this file is exceeded; try again in a few hours"
+    ),
+    DriveErrorReason.AUTOMATED_TRAFFIC: (
+        "Google is temporarily blocking downloads from this network as automated traffic; wait "
+        "(often an hour or more) and run again; files already analysed stay cached and are not "
+        "downloaded again"
     ),
     DriveErrorReason.RATE_LIMITED: (
         "Google Drive kept rate-limiting requests after several retries; try again later or "

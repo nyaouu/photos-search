@@ -906,3 +906,56 @@ def test_validate_key_unknown_and_breaker(router: respx.MockRouter, client: Driv
     assert client.validate_key().status == "unknown"
     client.breaker.trip(make_error(R.INVALID_KEY))
     assert client.validate_key().status == "invalid_key"
+
+
+def test_validate_key_ok_on_403_forbidden(router: respx.MockRouter, client: DriveClient) -> None:
+    """Live behaviour (2026-09-25): a valid key probing id "0" gets a plain 403 ``forbidden``."""
+    _probe(router).mock(return_value=error_response(403, "error_403_forbidden_live.json"))
+    assert client.validate_key().status == "ok"
+    _assert_safe(router)
+
+
+def test_validate_key_invalid_on_live_400_body(
+    router: respx.MockRouter, client: DriveClient
+) -> None:
+    """The exact 400 body Google returned for an invalid key (reason only in ``details``)."""
+    _probe(router).mock(return_value=error_response(400, "error_400_invalid_key_live.json"))
+    check = client.validate_key()
+    assert check.status == "invalid_key"
+    _assert_safe(router)
+
+
+_BLOCK_PAGE = (
+    Path(__file__).parent / "fixtures" / "error_403_automated_traffic_live.html"
+).read_bytes()
+
+
+def test_automated_traffic_page_is_not_forbidden(
+    router: respx.MockRouter, client: DriveClient
+) -> None:
+    """Live (2026-09-26): after a large download burst Google answered media GETs with a 403 HTML
+    "Sorry..." page. It must not be reported as "not shared", must not be retried, and must open
+    the breaker so later downloads fail fast without hitting Google again (ADR-038)."""
+    route = _media_route(router).mock(
+        return_value=httpx.Response(
+            403, content=_BLOCK_PAGE, headers={"content-type": "text/html; charset=UTF-8"}
+        )
+    )
+    with pytest.raises(DriveError) as info:
+        client.download_bytes(FILE_ID, expected_size=10, md5=None)
+    assert info.value.reason is R.AUTOMATED_TRAFFIC
+    assert "automated traffic" in str(info.value)
+    assert "Anyone with the link" not in str(info.value)
+    assert route.call_count == 1 and client.breaker.is_open
+    assert client.byte_budget.used == 0
+    with pytest.raises(DriveError):
+        client.download_bytes(FILE_ID, expected_size=10, md5=None)
+    assert route.call_count == 1
+    _assert_safe(router)
+
+
+def test_plain_403_json_is_still_forbidden(router: respx.MockRouter, client: DriveClient) -> None:
+    _media_route(router).mock(return_value=error_response(403, "error_403_forbidden_live.json"))
+    with pytest.raises(DriveError) as info:
+        client.download_bytes(FILE_ID, expected_size=10, md5=None)
+    assert info.value.reason is R.FORBIDDEN
