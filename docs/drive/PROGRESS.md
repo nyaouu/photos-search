@@ -222,3 +222,25 @@ Branch `feat/drive-source`, created from `main` at `b02908d`. Spec: `DRIVE_PROMP
     with the live HTML fixture and tests. Drive suites: 429 passed.
   - Process slip (orchestrator): the first export log was shown with some photo file names in
     it. After that, only counts and redacted lines were shown.
+
+## Phase 6: Optimize (done; measurement and documentation only)
+
+- perf-engineer built `benchmarks/drive_bench.py`: the real CLI with CoreML against a fake Drive
+  on 127.0.0.1 (80 ms per request, 50 Mbit/s per connection, 400 Mbit/s total), connected
+  through `DriveClient`'s `transport=` parameter.
+- Baseline, c8 with 300 images: 46.3 s, 6.48 img/s, TTFR 1.73 s, peak RSS 974 MB. 900 images:
+  135 s, peak RSS 1049 MB (**memory bounded**). Re-run: **0 bytes**, 1.18 s vs 1.13 s of listing
+  (**target met**). Downloads never idle; inference is 35% busy (network-bound).
+- Experiments (decisions identical in every run): c4 −65% (rejected); c16 +5.7% and c32 +6.5%
+  (not kept: the live run hit Google's anti-automation block at c8); E2 (pool threads =
+  concurrency + decode) +3.6%, reverted when the src lock was withdrawn, left as a follow-up with
+  an ADR; E3 (an export prefetcher) was half-written when the agent stalled, **reverted
+  unmeasured** by the orchestrator (patch kept in `.scratch/`); AsyncClient microbench: no gain;
+  HTTP/2, listing overlap, size ordering, and byte budget are estimates below the keep threshold.
+- Key finding: the export re-downloads every matched file (sequentially), 11.1 s = **24% of
+  wall**. That second download is what triggered Google's block live. Recommendation: reuse the
+  bytes fetched for analysis instead of downloading again.
+- Thumbnails (offline, synthetic only): decisions identical on 300/300, 18.7× fewer bytes, max
+  score delta 0.022. **Not adopted**: the eval set is unverified and the rate limit hides most of
+  the gain.
+- The perf agent stalled once (a watchdog timeout) and was resumed with its scope narrowed.
