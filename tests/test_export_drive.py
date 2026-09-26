@@ -766,3 +766,51 @@ def test_case_variant_root_dir_must_be_the_same_directory(
     st = export(outputs, [result(a2, MatchStatus.NO_MATCH)], [a2], downloader=None, root=lower)
     assert st.ignored_entries == 1 and st.removed == 0
     assert (outputs / "matched" / "drive" / DIR / "IMG_1.jpg").is_file()
+
+
+# --------------------------------------------------------------------------------------------
+# Review iteration 3
+# --------------------------------------------------------------------------------------------
+
+
+def test_leftover_temp_directory_fails_only_that_file(outputs: Path) -> None:
+    """F1: a non-file left at the temp path is a per-file failure, never an abort."""
+    a, b = item("a", "IMG_1.jpg"), item("b", "IMG_2.jpg")
+    blocker = outputs / "matched" / "drive" / DIR / f".IMG_1.jpg.tmp-{os.getpid()}"
+    blocker.mkdir(parents=True)
+    st = export(
+        outputs,
+        [result(a, MatchStatus.MATCH), result(b, MatchStatus.MATCH)],
+        [a, b],
+        downloader=FakeDownloader(),
+    )
+    assert (st.failed, st.created) == (1, 1)
+    assert blocker.is_dir()  # never deleted
+    assert set(manifest(outputs)["entries"]) == {f"matched/drive/{DIR}/IMG_2.jpg"}
+
+
+def test_exception_text_in_logs_is_sanitized(
+    outputs: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """SEC-2: exception messages naming Drive files are logged without control characters."""
+    evil = "IMG\x1b]0;pwn\x07.jpg"
+    a, b = item("a", evil), item("b", "IMG_2.jpg")
+    blocker = outputs / "matched" / "drive" / DIR / f".{evil}.tmp-{os.getpid()}"
+    blocker.mkdir(parents=True)
+    dl = FakeDownloader(fail={b.file_id: OSError(28, "No space left", f"/x/{evil}")})
+    with caplog.at_level("INFO"):
+        st = export(
+            outputs,
+            [result(a, MatchStatus.MATCH), result(b, MatchStatus.MATCH)],
+            [a, b],
+            downloader=dl,
+        )
+    assert st.failed == 2
+    assert "No space left" in caplog.text and "temporary path already exists" in caplog.text
+    assert "\x1b" not in caplog.text and "\x07" not in caplog.text
+    path = drive_manifest_path(outputs, ROOT)
+    path.write_text("{\x1b[2J", encoding="utf-8")  # a corrupt manifest's parse error
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        export(outputs, [], [], downloader=None)
+    assert "unreadable" in caplog.text and "\x1b" not in caplog.text

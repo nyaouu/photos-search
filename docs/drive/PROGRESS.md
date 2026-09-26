@@ -244,3 +244,23 @@ Branch `feat/drive-source`, created from `main` at `b02908d`. Spec: `DRIVE_PROMP
   score delta 0.022. **Not adopted**: the eval set is unverified and the rate limit hides most of
   the gain.
 - The perf agent stalled once (a watchdog timeout) and was resumed with its scope narrowed.
+
+## Final review and release (done)
+
+- Final reviews of `main...HEAD`: code-reviewer **SHIP** (4 minors); security-reviewer **SHIP**
+  (3 minors). The security review's history audit found no real key in any commit (only
+  `AIzaFAKE…` placeholders), `.env` untracked, the live fixtures free of keys and personal data,
+  and GET only.
+- FIX iteration 3:
+  - pipeline-engineer: a leftover non-regular temp fails only that file; `drive ls --json`
+    escapes lone surrogates; dead excepthook and hint code removed; accurate `(offline?)` hint;
+    `safe_text` on error, traceback, and logged exception text.
+  - drive-engineer: large uncompressed error bodies keep their first 64 KB (a regression from
+    iteration 2).
+  - orchestrator: the benchmark `--label` must be a safe path component.
+- **Final gates (orchestrator):** ruff format ✔, ruff check ✔, pyright 0 ✔,
+  **1249 passed / 3 skipped** (baseline 500 passed / 1 skipped), coverage **93%** (baseline 87%),
+  integration 18 passed, doctor exit 0 with `key check: ok`. The local scratch run gives reports
+  **and** exports byte-identical to the Phase 0 baseline.
+- Pending with the owner: re-try the real `outputs/` export (13 files) once Google's
+  anti-automation block clears.

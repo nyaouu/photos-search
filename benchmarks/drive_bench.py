@@ -45,6 +45,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -1087,6 +1088,16 @@ def clientmicro(args: argparse.Namespace) -> int:
 # ============================================================================================
 
 
+_LABEL_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def _label(value: str) -> str:
+    """A run label is a single safe path component (work dirs are ``WORK / label``)."""
+    if not _LABEL_RE.fullmatch(value) or value in (".", ".."):
+        raise argparse.ArgumentTypeError(f"label must match [A-Za-z0-9._-]+, got {value!r}")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1112,7 +1123,7 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--dataset", default=str(SYNTH))
             p.add_argument("--copies", type=int, default=1, help="serve the set N times")
             p.add_argument("--content-root", default=None, help="serve bytes from here")
-            p.add_argument("--label", default="drive")
+            p.add_argument("--label", default="drive", type=_label)
             p.add_argument("--concurrency", type=int, default=None, help="--drive-concurrency")
             p.add_argument(
                 "--toml", action="append", default=[], help="[drive] key=value (repeatable)"

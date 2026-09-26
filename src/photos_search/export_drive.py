@@ -195,8 +195,8 @@ def _load(outputs: Path, root: DriveRoot) -> _Manifest:
     except (OSError, ValueError) as exc:
         logger.warning(
             "Drive export manifest %s unreadable (%s); cleanup skipped, a fresh one is written",
-            path,
-            exc,
+            safe_text(str(path)),
+            safe_text(str(exc)),
         )
         return _Manifest("corrupt")
     out = _Manifest("ok")
@@ -461,7 +461,11 @@ class _RootExporter:
                         os.unlink(p)
                         self.c.temp_removed += 1
                     except (OSError, _UnsafePath) as exc:
-                        logger.warning("could not remove temp file %s: %s", safe_text(str(p)), exc)
+                        logger.warning(
+                            "could not remove temp file %s: %s",
+                            safe_text(str(p)),
+                            safe_text(str(exc)),
+                        )
 
     # -- placing -------------------------------------------------------------------------------
 
@@ -489,9 +493,15 @@ class _RootExporter:
         tmp = dest.parent / f".{dest.name}.tmp-{os.getpid()}"
         self.guard(tmp)
         if os.path.lexists(tmp):
-            # Not created by this call (the lock makes a concurrent writer impossible, so it is
-            # left over from an earlier failure): never write through it or delete it here.
-            raise _NotOurs(f"a temporary file already exists: {safe_text(tmp.name)}")
+            # Not created by this call (a leftover the sweep did not remove, e.g. a directory):
+            # never write through it or delete it; this one file fails, the export goes on.
+            logger.warning(
+                "not overwriting %s: a temporary path already exists: %s",
+                safe_text(key),
+                safe_text(tmp.name),
+            )
+            self.c.failed += 1
+            return False
         downloaded = False
         owned = True  # False when the O_EXCL create found someone else's file
         try:
@@ -522,11 +532,13 @@ class _RootExporter:
                 with contextlib.suppress(OSError):
                     self.new_entries[key] = self.entry_for(item, dest)
             if isinstance(exc, _NotOurs):
-                logger.warning("not overwriting %s: %s", safe_text(key), exc)
+                logger.warning("not overwriting %s: %s", safe_text(key), safe_text(str(exc)))
                 self.c.failed += 1
                 return False
             if isinstance(exc, _Mismatch):
-                logger.warning("Drive export failed for %s: %s", safe_text(key), exc)
+                logger.warning(
+                    "Drive export failed for %s: %s", safe_text(key), safe_text(str(exc))
+                )
                 self.c.failed += 1
                 return False
             raise
@@ -879,11 +891,11 @@ def _download(
             ex.c.report_only += 1
             logger.warning(
                 "Google Drive: %s; remaining exports of %s skipped",
-                exc.message,
+                safe_text(exc.message),
                 safe_text(ex.root.dir_name),
             )
             return False
-        logger.warning("Drive export failed for %s: %s", safe_text(key), exc.message)
+        logger.warning("Drive export failed for %s: %s", safe_text(key), safe_text(exc.message))
         ex.c.failed += 1
         return False
 
@@ -977,7 +989,9 @@ def _cleanup(
             ex.c.failed += 1
             ex.new_entries[key] = entry
         except OSError as exc:
-            logger.warning("could not remove stale Drive export %s: %s", safe_text(key), exc)
+            logger.warning(
+                "could not remove stale Drive export %s: %s", safe_text(key), safe_text(str(exc))
+            )
             ex.new_entries[key] = entry
 
 

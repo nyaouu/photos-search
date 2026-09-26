@@ -29,7 +29,7 @@ from photos_search.sources.base import (
     SecretStr,
 )
 from photos_search.sources.drive import UNEXPECTED_REASON, DriveSource, resolve_link
-from photos_search.sources.drive_client import DriveClient, load_api_key
+from photos_search.sources.drive_client import DriveClient, classify_http_error, load_api_key
 from photos_search.sources.drive_names import assign_root_dirs
 from photos_search.sources.drive_url import parse_drive_url
 
@@ -593,3 +593,56 @@ def test_error_body_of_empty_blocks_is_bounded(router: respx.MockRouter) -> None
     with pytest.raises(DriveError) as info:  # stops after 64 KB of compressed bytes
         client.get_metadata(FILE_ID)
     assert info.value.reason is R.NOT_FOUND
+
+
+# -- FIX 3: large identity error bodies keep their first 64 KB ---------------------------------
+
+
+def test_large_json_error_body_is_truncated_not_dropped(router: respx.MockRouter) -> None:
+    import json
+
+    body = fixture_json("error_403_rate_limit.json")
+    body["error"]["padding"] = "x" * (200 * 1024)  # after the reason: the body is ~200 KB
+    raw_body = json.dumps(body).encode()
+    assert len(raw_body) > 200 * 1024
+    client, clock = make_client()
+    route = router.get(META_URL).mock(
+        side_effect=[
+            httpx.Response(403, content=raw_body),
+            httpx.Response(200, json={"id": FILE_ID, "name": "a", "mimeType": "image/jpeg"}),
+        ]
+    )
+    client.get_metadata(FILE_ID)
+    assert route.call_count == 2 and len(clock.sleeps) == 1  # classified RATE_LIMITED, retried
+    assert classify_http_error(403, raw_body[: 64 * 1024]).reason is R.RATE_LIMITED
+
+
+def test_large_html_automated_traffic_page(router: respx.MockRouter) -> None:
+    page = (
+        b"<html><body>Our systems have detected unusual traffic. This page checks to see if "
+        b"it's really you sending the requests, and not a robot. automated queries</body>"
+        + b"<!--"
+        + b"p" * (200 * 1024)
+        + b"--></html>"
+    )
+    client, _ = make_client()
+    route = router.get(META_URL).mock(
+        return_value=httpx.Response(403, headers={"Content-Type": "text/html"}, content=page)
+    )
+    with pytest.raises(DriveError) as info:
+        client.get_metadata(FILE_ID)
+    assert info.value.reason is R.AUTOMATED_TRAFFIC
+    assert route.call_count >= 1
+
+
+def test_large_identity_json_success_body_is_bad_response(
+    router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(drive_client_module, "MAX_JSON_BYTES", 1024)
+    client, _ = make_client()
+    router.get(META_URL).mock(
+        return_value=httpx.Response(200, content=b'{"id": "' + b"a" * 5000 + b'"}')
+    )
+    with pytest.raises(DriveError) as info:
+        client.get_metadata(FILE_ID)
+    assert info.value.reason is R.BAD_RESPONSE

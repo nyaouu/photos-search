@@ -22,7 +22,6 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from types import TracebackType
 from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
@@ -343,27 +342,32 @@ def _guard(verbose: bool) -> Iterator[None]:
                 raise
             # A Drive command: never let Python print an unredacted traceback (DESIGN §14).
             if verbose:
-                err_console.print(Text(redact(traceback.format_exc())))
-            one_line = redact(f"unexpected error: {type(exc).__name__}: {exc}")
+                err_console.print(Text(_safe_lines(redact(traceback.format_exc()))))
+            one_line = safe_text(redact(f"unexpected error: {type(exc).__name__}: {exc}"))
             err_console.print(Text.assemble(("error:", "red"), " ", one_line))
             logger.info("fatal: %s", one_line, exc_info=True)  # the filter redacts exc_text
             raise typer.Exit(EXIT_FATAL) from None
         if verbose:
             if redacting:
-                err_console.print(Text(redact(traceback.format_exc())))
+                err_console.print(Text(_safe_lines(redact(traceback.format_exc()))))
             else:
                 err_console.print_exception()
         msg = str(exc)
         if isinstance(exc, sqlite3.Error):
             msg = f"cache is busy/locked; is another photos-search running? ({exc})"
         if redacting:
-            err_console.print(Text.assemble(("error:", "red"), " ", redact(msg)))
+            err_console.print(Text.assemble(("error:", "red"), " ", _safe_lines(redact(msg))))
         else:
             err_console.print(f"[red]error:[/red] {msg}")
         logger.info("fatal: %s", exc, exc_info=True)  # file log only
         raise typer.Exit(EXIT_FATAL) from None
     finally:
         _restore_excepthooks()
+
+
+def _safe_lines(text: str) -> str:
+    """``safe_text`` per line: control characters become ``?`` but line breaks are kept."""
+    return "\n".join(safe_text(line) for line in text.split("\n"))
 
 
 class _RateColumn(ProgressColumn):
@@ -761,14 +765,24 @@ def _parse_links(urls: Sequence[str]) -> list[DriveLink]:
     return [parse_drive_url(u) for u in urls]
 
 
+class _ControlCharFilter(logging.Filter):
+    """Drive commands: control characters from Drive names (terminal escapes) never reach a
+    log line or a logged traceback; line breaks are kept."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = _safe_lines(record.getMessage())
+        record.args = None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+            record.exc_info = None
+        if record.exc_text:
+            record.exc_text = _safe_lines(record.exc_text)
+        if record.stack_info:
+            record.stack_info = _safe_lines(record.stack_info)
+        return True
+
+
 _saved_hooks: dict[str, Any] = {}
-
-
-def _redacting_excepthook(
-    exc_type: type[BaseException], exc: BaseException, tb: TracebackType | None
-) -> None:
-    text = "".join(traceback.format_exception(exc_type, exc, tb))
-    sys.stderr.write(redact(text))
 
 
 def _redacting_thread_excepthook(args: threading.ExceptHookArgs) -> None:
@@ -776,26 +790,24 @@ def _redacting_thread_excepthook(args: threading.ExceptHookArgs) -> None:
         return
     name = args.thread.name if args.thread is not None else "?"
     text = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
-    sys.stderr.write(redact(f"Exception in thread {name}:\n{text}"))
+    sys.stderr.write(_safe_lines(redact(f"Exception in thread {name}:\n{text}")))
 
 
 def _restore_excepthooks() -> None:
-    if "sys" in _saved_hooks:
-        sys.excepthook = _saved_hooks.pop("sys")
     if "threading" in _saved_hooks:
         threading.excepthook = _saved_hooks.pop("threading")
 
 
 def _install_redaction() -> None:
     """``RedactingFilter`` on every root-logger handler, redacted fatal/traceback printing, and
-    redacting ``sys``/``threading`` excepthooks (restored when the command ends)."""
+    a redacting ``threading.excepthook`` (restored when the command ends). Main-thread errors
+    never reach ``sys.excepthook``: ``_guard`` catches every Exception in Drive commands."""
     _redaction["active"] = True
     for h in logging.getLogger().handlers:
         if not any(isinstance(f, RedactingFilter) for f in h.filters):
             h.addFilter(RedactingFilter())
-    if "sys" not in _saved_hooks:
-        _saved_hooks["sys"] = sys.excepthook
-        sys.excepthook = _redacting_excepthook
+        if not any(isinstance(f, _ControlCharFilter) for f in h.filters):
+            h.addFilter(_ControlCharFilter())  # after RedactingFilter: sees the final text
     if "threading" not in _saved_hooks:
         _saved_hooks["threading"] = threading.excepthook
         threading.excepthook = _redacting_thread_excepthook
@@ -1429,8 +1441,8 @@ def _drive_run_body(
                 why = (
                     "Google Drive is unavailable" if err is None else f"Google Drive: {err.message}"
                 )
-                cmd = "run" if with_match else "scan"
-                return f"{why}; re-run 'photos-search {cmd} --drive {v.root.url}' later"
+                # Exports happen only in ``run`` (``scan`` never matches or exports).
+                return f"{why}; re-run 'photos-search run --drive {v.root.url}' later"
 
             t_match = time.perf_counter()
             outcome = _drive_match_report_export(
@@ -1540,10 +1552,13 @@ def _drive_match(
                 if active is None:
                     return f"no Google Drive API key configured (set {API_KEY_ENV}); then {again}"
                 err = active.breaker.error
-                why = (
-                    "Google Drive is unavailable" if err is None else f"Google Drive: {err.message}"
-                )
-                return f"{why} (offline?); re-run {again} when online"
+                if err is None or err.reason in (
+                    DriveErrorReason.NETWORK,
+                    DriveErrorReason.TIMEOUT,
+                ):
+                    why = "Google Drive is unreachable" if err is None else err.message
+                    return f"{why} (offline?); re-run {again} when online"
+                return f"Google Drive: {err.message}; fix it, then re-run {again}"
 
             outcome = _drive_match_report_export(
                 settings,
@@ -1659,6 +1674,8 @@ def _terminal_json(text: str) -> str:
     return "".join(
         c
         if c.isprintable() or c == "\n"
+        else f"\\u{ord(c):04x}"
+        if 0xD800 <= ord(c) <= 0xDFFF  # a lone surrogate cannot be encoded: escape it as is
         else "".join(
             f"\\u{int.from_bytes(b[i : i + 2], 'big'):04x}"
             for b in (c.encode("utf-16-be"),)

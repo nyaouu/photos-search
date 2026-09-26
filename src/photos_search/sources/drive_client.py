@@ -181,12 +181,29 @@ class ErrorDetails:
     """``error.details[]`` ``google.rpc.ErrorInfo`` ``reason`` values (AIP-193 shape)."""
 
 
+_REASON_SCAN_RE: Final = re.compile(rb'"reason"\s*:\s*"([A-Za-z_]{1,64})"')
+_MESSAGE_SCAN_RE: Final = re.compile(rb'"message"\s*:\s*"([^"\\]{0,512})"')
+
+
+def _scan_error_body(body: bytes) -> ErrorDetails:
+    """Fallback for a body that is not complete JSON (an error body truncated at
+    ``MAX_ERROR_BODY_BYTES``): pick ``"reason"``/``"message"`` values out of the bytes. Upper
+    case reasons are ErrorInfo reasons, the others legacy ``errors[].reason`` values."""
+    found = {m.decode("ascii") for m in _REASON_SCAN_RE.findall(body)}
+    msg = _MESSAGE_SCAN_RE.search(body)
+    return ErrorDetails(
+        message=msg.group(1).decode("utf-8", "replace") if msg else "",
+        reasons=frozenset(r for r in found if not r.isupper()),
+        info_reasons=frozenset(r for r in found if r.isupper()),
+    )
+
+
 def parse_error_body(body: bytes) -> ErrorDetails:
     """Parse a Google error body defensively (legacy ``errors[]`` and/or ``details[]``)."""
     try:
         data = json.loads(body)
     except (ValueError, UnicodeDecodeError):
-        return ErrorDetails()
+        return _scan_error_body(body)
     if not isinstance(data, dict):
         return ErrorDetails()
     err: Any = data.get("error")
@@ -864,11 +881,16 @@ class DriveClient:
             if time.monotonic() > deadline:
                 raise _Retry(make_error(R.TIMEOUT))
             received += len(chunk)
-            if received > limit:
-                raise make_error(R.BAD_RESPONSE)
             if inflater is None:
+                if received > limit:
+                    # Identity body over the cap: keep its first ``limit + 1`` bytes (callers
+                    # see the overflow: JSON fails, error bodies are truncated) and stop.
+                    yield chunk[: len(chunk) - (received - limit) + 1]
+                    return
                 yield chunk
                 continue
+            if received > limit:
+                raise make_error(R.BAD_RESPONSE)
             data = chunk
             while data:
                 out = inflater.decompress(data, limit - produced + 1)
