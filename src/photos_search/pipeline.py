@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Final
 
-from photos_search.imageio import decode_bytes, decode_image
+from photos_search.imageio import decode_bytes, decode_image, decode_thumbnail
 from photos_search.sources.base import FetchError, FetchFn
 from photos_search.types import (
     DecodedImage,
@@ -271,8 +271,12 @@ def _safe_load(
             return _FetchFailed(record, cancelled), fetch_s, 0.0
         t = time.perf_counter()
         try:
-            result: DecodeResult = decode_bytes(record, blob.data, max_side)
-        except Exception as exc:  # decode_bytes should never raise; be defensive
+            hint = blob.thumb
+            if hint is None:
+                result: DecodeResult = decode_bytes(record, blob.data, max_side)
+            else:  # Tier 1 thumbnail: faces in original pixels (docs/tiered/DESIGN.md §5.2)
+                result = decode_thumbnail(record, blob.data, max_side, hint)
+        except Exception as exc:  # the decoders should never raise; be defensive
             result = DecodeFailure(record, _err(exc))
         finally:
             decode_sem.release()

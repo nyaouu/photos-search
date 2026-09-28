@@ -4,7 +4,8 @@ Accepted: folder links (``/drive/folders/<id>``, ``/drive/u/<n>/folders/<id>``,
 ``/drive/mobile/folders/<id>``, ``/folderview?id=``), file links (``/file/d/<id>[/view|/edit|
 /preview]``, ``/file/u/<n>/d/<id>``, ``/uc?id=``), ``/open?id=`` and bare ids (resolved later by
 ``files.get``), with or without a scheme, and an optional ``resourcekey`` query parameter
-(case-insensitive). Everything else raises ``DriveUrlError`` with a plain message.
+(case-insensitive). Surrounding quotes or angle brackets and shell escapes (``\\?``, ``\\=``)
+are removed first (T9). Everything else raises ``DriveUrlError`` with a plain message.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from photos_search.sources.base import (
     redact,
 )
 
-__all__ = ["canonical_url", "parse_drive_url"]
+__all__ = ["canonical_url", "normalize_link_text", "parse_drive_url"]
 
 DRIVE_HOST: Final = "drive.google.com"
 PHOTOS_HOSTS: Final[frozenset[str]] = frozenset({"photos.google.com", "photos.app.goo.gl"})
@@ -124,9 +125,37 @@ def _parse_path(segments: list[str], query_id: str | None) -> tuple[str | None, 
     return None, LinkKind.UNKNOWN
 
 
+_QUOTE_PAIRS: Final[tuple[tuple[str, str], ...]] = (
+    ('"', '"'),
+    ("'", "'"),
+    ("`", "`"),
+    ("\u201c", "\u201d"),  # double smart quotes
+    ("\u2018", "\u2019"),  # single smart quotes
+    ("<", ">"),
+)
+
+
+def normalize_link_text(value: str) -> str:
+    """Undo the usual copy-and-paste damage (docs/tiered/DESIGN.md §9, T9): trim whitespace,
+    strip matching surrounding quotes or angle brackets (repeatedly), and remove every backslash
+    (shell escapes such as ``\\?``, ``\\=``, ``\\&``; a backslash never occurs in a Drive URL)."""
+    text = value.strip()
+    changed = True
+    while changed and len(text) >= 2:
+        changed = False
+        for opening, closing in _QUOTE_PAIRS:
+            if text.startswith(opening) and text.endswith(closing):
+                text = text[len(opening) : len(text) - len(closing)].strip()
+                changed = True
+                break
+    return text.replace("\\", "").strip()
+
+
 def parse_drive_url(value: str, /) -> DriveLink:
-    """Parse a Drive folder/file link or a bare id (DESIGN §8 table). Raises ``DriveUrlError``."""
-    raw = value.strip() if isinstance(value, str) else ""
+    """Parse a Drive folder/file link or a bare id (DESIGN §8 table). Raises ``DriveUrlError``.
+
+    The input is first cleaned by ``normalize_link_text`` (quotes, ``<...>``, shell escapes)."""
+    raw = normalize_link_text(value) if isinstance(value, str) else ""
     if not raw:
         raise DriveUrlError(MSG_BAD_ID)
 

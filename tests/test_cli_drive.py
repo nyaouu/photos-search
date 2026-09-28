@@ -38,7 +38,7 @@ from conftest import (
     save_image,
     unit_vector,
 )
-from drive import FakeDrive, fid
+from drive import FAST_PACING, FakeDrive, fid
 from typer.testing import CliRunner
 
 import photos_search.cli as cli_mod
@@ -46,6 +46,7 @@ from photos_search.cli import app
 from photos_search.sources.base import (
     API_KEY_ENV,
     SOURCE_REPORT_COLUMNS,
+    TIER_REPORT_COLUMNS,
     ApiKeyLookup,
     DriveSettings,
     SecretStr,
@@ -123,7 +124,9 @@ def make_env(
 
     def make_client(lookup: ApiKeyLookup, settings: DriveSettings, stop: threading.Event):
         assert lookup.key is not None
-        fast = dataclasses.replace(settings, max_attempts=max_attempts, max_backoff_s=max_backoff_s)
+        fast = dataclasses.replace(
+            settings, max_attempts=max_attempts, max_backoff_s=max_backoff_s, **FAST_PACING
+        )
         client = DriveClient(lookup.key, fast, version="test", cancel=stop, sleep=sleeps.append)
         clients.append(client)
         return client
@@ -196,7 +199,7 @@ def test_run_drive_nested_reports_exports_and_rerun(env: Env, workers: str) -> N
     assert files_under(env.outputs / "_review") == {f"drive/{DIR}/ceremony/maybe.png"}
     rows = csv_rows(env.outputs)
     header = (env.outputs / "report.csv").read_text(encoding="utf-8").splitlines()[0]
-    assert header == ",".join((*REPORT_COLUMNS, *SOURCE_REPORT_COLUMNS))
+    assert header == ",".join((*REPORT_COLUMNS, *SOURCE_REPORT_COLUMNS, *TIER_REPORT_COLUMNS))
     by_path = {row["path"]: row for row in rows}
     top = by_path[f"drive/{DIR}/IMG_top.jpg"]
     assert (top["status"], top["source_kind"], top["source_id"]) == (
@@ -223,7 +226,8 @@ def test_run_drive_nested_reports_exports_and_rerun(env: Env, workers: str) -> N
     assert doc["sources"][0]["kind"] == "local"
     assert (env.outputs / ".drive" / f"{ROOT}.json").is_file()
     assert 'Drive "Wedding / Day 1": 4 images' in " ".join(r.output.split())
-    assert len(env.media_requests()) == 7  # 4 analysed + 3 exported
+    # Download once (T4): 4 analysed; the 3 exports are copied from the spool.
+    assert len(env.media_requests()) == 4
     first_csv = (env.outputs / "report.csv").read_bytes()
     first_json = (env.outputs / "report.json").read_bytes()
 
@@ -359,7 +363,7 @@ def test_breaker_open_writes_reports_and_exits_1(env: Env) -> None:
     rows = {row["path"]: row for row in csv_rows(env.outputs)}
     reasons = {row["error_reason"] for p, row in rows.items() if p.startswith("drive/")}
     assert "daily_limit" in reasons
-    assert "not downloaded" in " ".join(r.output.split())
+    assert "deferred because of it" in " ".join(r.output.split())
 
 
 def test_scan_drive_then_match_offline(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -779,6 +783,9 @@ def test_ctrl_c_during_export_download_leaves_no_temp(env: Env) -> None:
         return httpx.Response(200, content=interrupted())
 
     env.fake.media_override[F_TOP] = media
+    # Analyse first (``scan``), so the ``run`` export downloads (T4 would copy from the spool).
+    scan = invoke(env, "scan", "--drive", URL, "--workers", "0")
+    assert scan.exit_code == 0, scan.output
     r = invoke(env, "run", "--drive", URL, "--workers", "0")
     assert r.exit_code == 130, r.output
     assert temps(env.project.root) == []

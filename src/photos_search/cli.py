@@ -19,11 +19,12 @@ import threading
 import time
 import traceback
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
+import numpy as np
 import typer
 from rich.console import Console
 from rich.logging import RichHandler
@@ -68,8 +69,10 @@ from photos_search.matcher import (
 from photos_search.pipeline import STAGES, PipelineError, index_records
 from photos_search.sources.base import (
     API_KEY_ENV,
+    DEFERRED_STATUS,
     REPORTED_SKIP_REASONS,
     USER_MESSAGES,
+    AnalysisTier,
     ApiKeyLookup,
     DriveConfigError,
     DriveDownloader,
@@ -82,7 +85,6 @@ from photos_search.sources.base import (
     DriveSettings,
     DriveUrlError,
     ErrorScope,
-    FetchedBlob,
     FetchError,
     RedactingFilter,
     ReportSources,
@@ -90,6 +92,7 @@ from photos_search.sources.base import (
     SkipReason,
     SourceKind,
     SourceRowInfo,
+    is_drive_source_id,
     redact,
 )
 from photos_search.types import (
@@ -107,6 +110,8 @@ if TYPE_CHECKING:
     from photos_search.engine import FaceEngine
     from photos_search.sources.drive import DriveSource
     from photos_search.sources.drive_client import DriveClient
+    from photos_search.sources.ledger import RequestLedger
+    from photos_search.sources.tiers import Escalation
 
 logger = logging.getLogger(__name__)
 
@@ -237,12 +242,67 @@ DriveTimeoutOpt = Annotated[
         rich_help_panel=DRIVE_PANEL,
     ),
 ]
+DriveTierOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--drive-tier",
+        help="auto (thumbnails first, originals when needed) | thumbnail-only | full "
+        "(default auto).",
+        rich_help_panel=DRIVE_PANEL,
+    ),
+]
+DriveThumbSizeOpt = Annotated[
+    int | None,
+    typer.Option(
+        "--drive-thumb-size",
+        min=320,
+        max=4096,
+        help="Thumbnail long side in pixels for tier 1 (default 1600).",
+        rich_help_panel=DRIVE_PANEL,
+    ),
+]
+DriveEscalateBandOpt = Annotated[
+    float | None,
+    typer.Option(
+        "--drive-escalate-band",
+        min=0.0,
+        max=0.5,
+        help="Score band around the thresholds that is checked on the original (default 0.05).",
+        rich_help_panel=DRIVE_PANEL,
+    ),
+]
+DriveWaitOnBlockOpt = Annotated[
+    float | None,
+    typer.Option(
+        "--drive-wait-on-block",
+        min=0.0,
+        max=180.0,
+        metavar="MINUTES",
+        help="After Google blocks a host, wait this long, probe once, and resume slowly "
+        "(default 0: stop and defer).",
+        rich_help_panel=DRIVE_PANEL,
+    ),
+]
+DriveMaxRequestsOpt = Annotated[
+    int | None,
+    typer.Option(
+        "--drive-max-requests",
+        min=0,
+        help="Hard cap on Google requests per run; the rest is deferred (0 = no cap).",
+        rich_help_panel=DRIVE_PANEL,
+    ),
+]
 _DRIVE_PARAMS: tuple[str, ...] = (
     "drive",
     "drive_concurrency",
     "drive_max_files",
     "drive_max_depth",
     "drive_timeout",
+    "drive_tier",
+    "drive_thumb_size",
+    "drive_escalate_band",
+    "drive_wait_on_block",
+    "drive_max_requests",
 )
 
 
@@ -692,7 +752,12 @@ class _CachedRun:
     refs: list[RefFace]
 
 
-def _fully_cached_index(settings: Settings, records: Sequence[ImageRecord]) -> _CachedRun | None:
+def _fully_cached_index(
+    settings: Settings,
+    records: Sequence[ImageRecord],
+    *,
+    drive_check: Callable[[FaceIndex, Sequence[RefFace]], bool] | None = None,
+) -> _CachedRun | None:
     """Open the cache without model sessions when nothing needs the engine, else None.
 
     Returns the ref records and cached refs from the same scan, so the gallery is built from
@@ -718,7 +783,7 @@ def _fully_cached_index(settings: Settings, records: Sequence[ImageRecord]) -> _
         loaded = [c for c in cached_refs if c is not None]
         if ref_records and len(loaded) == len(ref_records):
             _fresh, todo = index.split_fresh(records)
-            if not todo:
+            if not todo and (drive_check is None or drive_check(index, loaded)):
                 logger.info("all refs and %d inputs cached: skipping model load", len(records))
                 return _CachedRun(index, ref_records, loaded)
     except BaseException:
@@ -748,6 +813,11 @@ def _drive_overrides(values: dict[str, Any]) -> dict[str, Any]:
         "max_files": values.get("drive_max_files"),
         "max_depth": values.get("drive_max_depth"),
         "timeout_s": values.get("drive_timeout"),
+        "tier": values.get("drive_tier"),
+        "thumb_size": values.get("drive_thumb_size"),
+        "escalate_band": values.get("drive_escalate_band"),
+        "wait_on_block_min": values.get("drive_wait_on_block"),
+        "max_requests": values.get("drive_max_requests"),
     }
 
 
@@ -993,27 +1063,17 @@ def _persist_listings(index: FaceIndex, sources: Sequence[DriveSource]) -> None:
 
 def _unique_drive_records(
     views: Sequence[_RootView],
-) -> tuple[list[ImageRecord], dict[str, DriveSource]]:
-    """One record per file across roots; the first root in ``root_id`` order owns the fetch."""
-    unique: list[ImageRecord] = []
+) -> tuple[list[DriveItem], dict[str, DriveSource]]:
+    """One item per file across roots; the first root in ``root_id`` order owns the fetch."""
+    unique: list[DriveItem] = []
     owners: dict[str, DriveSource] = {}
     for v in views:
         assert v.source is not None
         for sid, item in v.items.items():
             if sid not in owners:
                 owners[sid] = v.source
-                unique.append(item.to_record())
+                unique.append(item)
     return unique, owners
-
-
-def _multi_root_fetch(owners: dict[str, DriveSource]) -> Callable[[ImageRecord], FetchedBlob]:
-    def fetch(record: ImageRecord) -> FetchedBlob:
-        src = owners.get(str(record.path))
-        if src is None:
-            raise FetchError(DriveErrorReason.BAD_REQUEST, "not part of this Google Drive listing")
-        return src.fetch(record)
-
-    return fetch
 
 
 def _all_cached_stats(n: int) -> PipelineStats:
@@ -1047,31 +1107,6 @@ def _merge_stats(a: PipelineStats | None, b: PipelineStats) -> PipelineStats:
     )
 
 
-def _index_drive(
-    settings: Settings,
-    dsettings: DriveSettings,
-    records: Sequence[ImageRecord],
-    owners: dict[str, DriveSource],
-    engine: EngineProtocol,
-    index: IndexProtocol,
-    stop: threading.Event,
-) -> PipelineStats:
-    workers = 0 if settings.workers == 0 else dsettings.concurrency
-    with _progress(len(records), "Google Drive") as advance:
-        return index_records(
-            records,
-            engine,
-            index,
-            max_side=settings.max_side,
-            workers=workers,
-            batch_size=settings.batch_size,
-            progress=advance,
-            stop_event=stop,
-            fetch=_multi_root_fetch(owners),
-            decode_limit=max(1, settings.workers),
-        )
-
-
 _SKIP_MESSAGES: dict[SkipReason, str] = {
     SkipReason.TOO_LARGE: (
         "the file is larger than the per-file download limit ([drive] max_file_mb)"
@@ -1096,10 +1131,41 @@ def _skip_results(views: Sequence[_RootView]) -> list[ImageResult]:
     return out
 
 
+@dataclasses.dataclass(slots=True)
+class _TierView:
+    """What reports, export and the summary need from the tiered pass (or the cache)."""
+
+    variants: dict[str, ImageRecord]
+    tiers: dict[str, AnalysisTier]
+    deferred: dict[str, str]
+    failures: dict[str, FetchError]
+    escalated: dict[str, Escalation] = dataclasses.field(default_factory=dict)
+    n_tier1: int = 0
+    n_tier2: int = 0
+
+
+_DEFERRED_MESSAGES: dict[str, str] = {
+    "needs_full_check": "deferred: the full-resolution check has not run yet",
+    "cancelled": "deferred: interrupted before this image was analysed",
+    "disk_full": "deferred: not enough free disk space for the download spool",
+    "not_analysed": "deferred: not analysed in this run",
+}
+
+
+def _deferred_message(reason: str) -> str:
+    known = _DEFERRED_MESSAGES.get(reason)
+    if known is not None:
+        return known
+    try:
+        return f"deferred: {USER_MESSAGES[DriveErrorReason(reason)]}"
+    except ValueError:
+        return f"deferred: {reason}"
+
+
 def _report_sources(
     settings: Settings,
     views: Sequence[_RootView],
-    failures: Mapping[str, FetchError],
+    tv: _TierView,
     *,
     local_scanned: bool,
     n_local: int,
@@ -1113,6 +1179,14 @@ def _report_sources(
         )
     rows: dict[str, SourceRowInfo] = {}
     for v in views:
+        tier_counts: dict[str, int] = {}
+        n_deferred = 0
+        for sid in v.items:
+            t = tv.tiers.get(sid)
+            if sid in tv.deferred:
+                n_deferred += 1
+            elif t is not None:
+                tier_counts[str(t)] = tier_counts.get(str(t), 0) + 1
         summaries.append(
             ReportSourceSummary(
                 SourceKind.DRIVE,
@@ -1124,27 +1198,44 @@ def _report_sources(
                 n_images=v.n_images,
                 skipped=dict(v.skipped),
                 errors=v.errors,
+                tiers=tier_counts,
+                n_analysed=len(v.items) - n_deferred,
             )
         )
         for sid, it in v.items.items():
-            fail = failures.get(sid)
+            reason = tv.deferred.get(sid)
+            fail = tv.failures.get(sid)
+            tier = tv.tiers.get(sid)
+            if reason is not None:
+                rows[sid] = SourceRowInfo(
+                    SourceKind.DRIVE,
+                    sid,
+                    it.web_link,
+                    reason,
+                    _deferred_message(reason),
+                    analysis_tier="" if tier is None else str(tier),
+                    deferred_reason=reason,
+                    status=DEFERRED_STATUS,
+                )
+                continue
             rows[sid] = SourceRowInfo(
                 SourceKind.DRIVE,
                 sid,
                 it.web_link,
                 "" if fail is None else fail.reason,
                 None if fail is None else fail.message,
+                analysis_tier="" if tier is None else str(tier),
             )
         for sid, it in v.skips.items():
-            reason = it.skip_reason
+            skip = it.skip_reason
             rows.setdefault(
                 sid,
                 SourceRowInfo(
                     SourceKind.DRIVE,
                     sid,
                     it.web_link,
-                    "" if reason is None else str(reason),
-                    None if reason is None else _SKIP_MESSAGES.get(reason),
+                    "" if skip is None else str(skip),
+                    None if skip is None else _SKIP_MESSAGES.get(skip),
                 ),
             )
     return ReportSources(tuple(summaries), rows)
@@ -1179,29 +1270,53 @@ class _DriveOutcome:
 
 def _drive_match_report_export(
     settings: Settings,
+    dsettings: DriveSettings,
     index: IndexProtocol,
     gallery: Gallery,
     local: Sequence[ImageRecord],
     views: Sequence[_RootView],
-    failures: Mapping[str, FetchError],
+    tv: _TierView,
     downloader: Callable[[_RootView], DriveDownloader | None],
     *,
     local_scanned: bool,
     not_exported_hint: Callable[[_RootView], str],
 ) -> _DriveOutcome:
     """One gallery over local + every root; reports with source columns; local export as
-    today (skipped with 0 local records); then one Drive export per root (DESIGN §5.1)."""
-    from photos_search.export_drive import export_drive_results
+    today (skipped with 0 local records); then one Drive export per root (DESIGN §5.1).
 
-    drive_records = [rec for v in views for rec in v.records()]
-    fm = index.load_face_matrix([*local, *drive_records])
-    matched = match_images(
+    Drive records use the cached variant (full, else thumbnail; ADR-040), Tier 1 rows are
+    matched without their shadow faces, and deferred rows reach reports and export as "not
+    indexed" (review CR-1), so export never acts on an unfinished decision."""
+    from photos_search.export_drive import export_drive_results
+    from photos_search.sources.tiers import tier_results
+    from photos_search.tiered import deferred_result
+
+    drive_records: list[ImageRecord] = []
+    for v in views:
+        for sid, it in v.items.items():
+            drive_records.append(tv.variants.get(sid, it.to_record()))
+    records = [*local, *drive_records]
+    fm = index.load_face_matrix(records)
+    thumb_rows = np.array(
+        [
+            i >= len(local) and tv.tiers.get(str(r.path)) is AnalysisTier.THUMBNAIL
+            for i, r in enumerate(records)
+        ],
+        dtype=np.bool_,
+    )
+    matched = tier_results(
         fm,
+        thumb_rows,
         gallery,
         threshold=settings.threshold,
         review_threshold=settings.review_threshold,
         min_face_px=settings.min_face_px,
+        det_thresh=settings.det_thresh,
     )
+    for i in range(len(local), len(matched)):
+        rec = records[i]
+        if str(rec.path) in tv.deferred:
+            matched[i] = deferred_result(rec)
     local_results = matched[: len(local)]
     results = [*matched, *_skip_results(views)]
     write_reports(
@@ -1210,7 +1325,7 @@ def _drive_match_report_export(
         model_fingerprint=index.model_fingerprint,
         settings_summary=_settings_summary(settings),
         sources=_report_sources(
-            settings, views, failures, local_scanned=local_scanned, n_local=len(local)
+            settings, views, tv, local_scanned=local_scanned, n_local=len(local)
         ),
     )
     local_export: ExportStats | None = None
@@ -1244,7 +1359,23 @@ def _drive_match_report_export(
                 "%d Drive results were not exported: %s", stats.report_only, not_exported_hint(v)
             )
         exports.append(stats)
+    del dsettings
     return _DriveOutcome(results, local_export, exports)
+
+
+def _status_counts(results: Sequence[ImageResult], tv: _TierView) -> dict[str, int]:
+    out = {str(s): 0 for s in MatchStatus}
+    out[DEFERRED_STATUS] = 0
+    for r in results:
+        if str(r.abs_path) in tv.deferred:
+            out[DEFERRED_STATUS] += 1
+        else:
+            out[str(r.status)] += 1
+    return out
+
+
+def _mb(n: int) -> str:
+    return f"{n / (1024 * 1024):.0f} MB" if n >= 1024 * 1024 else f"{n / 1024:.0f} KB"
 
 
 def _print_drive_lines(
@@ -1252,9 +1383,12 @@ def _print_drive_lines(
     exports: Sequence[DriveExportStats] | None,
     *,
     fresh_ids: set[str] | None,
-    failures: Mapping[str, FetchError],
+    tv: _TierView,
+    results: Sequence[ImageResult] | None,
+    ledger: RequestLedger | None,
+    elapsed_s: float,
 ) -> None:
-    """DESIGN §13.5 summary lines (Drive commands only)."""
+    """DESIGN §13.5 summary lines plus the T7 completeness and request lines (Drive only)."""
     for i, v in enumerate(views):
         n = len(v.items)
         n_skipped = sum(v.skipped.values())
@@ -1265,16 +1399,32 @@ def _print_drive_lines(
         )
         if v.from_cache:
             state += " (from cache)"
+        n_deferred = sum(1 for sid in v.items if sid in tv.deferred)
+        n_failed = sum(1 for sid in v.items if sid in tv.failures)
         if fresh_ids is None:
             detail = "from cache"
         else:
             n_cached = sum(1 for sid in v.items if sid in fresh_ids)
-            n_failed = sum(1 for sid in v.items if sid in failures)
             detail = (
-                f"{n_cached} cached, {max(0, n - n_cached - n_failed)} downloaded, "
-                f"{n_failed} failed"
+                f"{n_cached} cached, {max(0, n - n_cached - n_failed - n_deferred)} analysed, "
+                f"{n_failed} failed, {n_deferred} deferred"
             )
         _say(f'Drive "{v.root.name}": {n} images ({detail}), {n_skipped} skipped, {state}')
+        n_thumb = sum(
+            1
+            for sid in v.items
+            if sid not in tv.deferred and tv.tiers.get(sid) is AnalysisTier.THUMBNAIL
+        )
+        n_full = sum(
+            1
+            for sid in v.items
+            if sid not in tv.deferred and tv.tiers.get(sid) is AnalysisTier.FULL
+        )
+        word = "complete" if n_deferred == 0 and v.complete else "incomplete"
+        _say(
+            f"  {word}: {n - n_deferred}/{n} analysed ({n_thumb} thumbnail, {n_full} full), "
+            f"{n_deferred} deferred" + ("" if v.complete else "; the listing itself is incomplete")
+        )
         if exports is not None:
             e = exports[i]
             line = (
@@ -1286,6 +1436,34 @@ def _print_drive_lines(
             if e.cleanup_skipped:
                 line += f", cleanup skipped for {e.cleanup_skipped} (use --prune-exports)"
             _say(line)
+    if results is not None:
+        drive_results = [r for r in results if is_drive_source_id(str(r.abs_path))]
+        counts = _status_counts(drive_results, tv)
+        _say("  " + " · ".join(f"{k} {v}" for k, v in counts.items()))
+    summary = None if ledger is None else ledger.summary()
+    total = sum(len(v.items) for v in views)
+    if summary is not None:
+        bp = summary.by_purpose
+        api = summary.by_host.get("api", 0)
+        n_media = summary.by_host.get("media", 0) - bp.get("hop", 0) * 0
+        media_analysis = bp.get("media_analysis", 0)
+        media_export = bp.get("media_export", 0)
+        esc = len(tv.escalated)
+        rate = f"{100.0 * media_analysis / total:.1f}%" if total else "n/a"
+        n_bytes = sum(summary.bytes_by_host.values())
+        _say(
+            f"  requests: api {api} (list {bp.get('list', 0)}, get {bp.get('get', 0)}"
+            f", refresh {bp.get('refresh', 0)}) · thumbnail {bp.get('thumbnail', 0)} · media "
+            f"{media_analysis + media_export} (analysis {media_analysis}, export {media_export}) "
+            f"· hops {bp.get('hop', 0)}"
+        )
+        imgs = f"{total / elapsed_s:.2f} img/s" if elapsed_s > 0 and total else "n/a"
+        _say(
+            f"  retries {summary.retries} · 429s {summary.n_429} · blocks {summary.blocks} · "
+            f"breaker events {summary.breaker_events} · escalated {esc} · alt=media {rate} of "
+            f"images · bytes {_mb(n_bytes)} · {elapsed_s:.1f} s · {imgs}"
+        )
+        del n_media
     logger.info(
         "drive summary: %s",
         json.dumps(
@@ -1295,20 +1473,19 @@ def _print_drive_lines(
                     "n_images": len(v.items),
                     "complete": v.complete,
                     "from_cache": v.from_cache,
+                    "n_deferred": sum(1 for sid in v.items if sid in tv.deferred),
                     "export": None if exports is None else dataclasses.asdict(exports[i]),
                 }
                 for i, v in enumerate(views)
             ]
         ),
     )
-
-
-def _merged_failures(sources: Sequence[DriveSource]) -> dict[str, FetchError]:
-    out: dict[str, FetchError] = {}
-    for src in sources:
-        for sid, err in src.fetch_failures.items():
-            out.setdefault(sid, err)
-    return out
+    if summary is not None:
+        logger.info("drive requests: %s", json.dumps(summary.to_dict(), sort_keys=True))
+        reasons: dict[str, int] = {}
+        for esc in tv.escalated.values():
+            reasons[esc.reason] = reasons.get(esc.reason, 0) + 1
+        logger.info("drive escalations: %s", json.dumps(dict(sorted(reasons.items()))))
 
 
 def _keep_previous_drive_outputs(t0: float) -> None:
@@ -1317,6 +1494,12 @@ def _keep_previous_drive_outputs(t0: float) -> None:
     )
     err_console.print("[yellow]nothing written: previous reports and exports kept[/yellow]")
     _print_summary(results=[], stats=None, elapsed_s=time.perf_counter() - t0)
+
+
+def _ledger_path(settings: Settings) -> Path:
+    from photos_search.sources.ledger import LEDGER_FILENAME
+
+    return settings.cache_path.parent / LEDGER_FILENAME
 
 
 def _drive_run(
@@ -1329,6 +1512,8 @@ def _drive_run(
     with_match: bool,
 ) -> None:
     """``run --drive`` (``with_match``) and ``scan --drive`` (DESIGN §5.1, §5.2)."""
+    import uuid
+
     dsettings = load_drive_settings(overrides)
     lookup = _require_key()  # exit 1 before anything is written
     setup_logging(settings)
@@ -1336,6 +1521,7 @@ def _drive_run(
     logger.info("drive settings: %s", json.dumps(drive_settings_to_dict(dsettings)))
     stop = threading.Event()  # ONE event: client cancel + index_records stop_event
     client = _make_drive_client(lookup, dsettings, stop)
+    record: dict[str, Any] = {}
     try:
         _drive_run_body(
             settings,
@@ -1346,12 +1532,65 @@ def _drive_run(
             inputs_explicit=inputs_explicit,
             t0=t0,
             with_match=with_match,
+            record=record,
         )
     except BaseException:
         stop.set()  # Ctrl+C or any failure: abort downloads still in flight
         raise
     finally:
         client.close()
+        ledger = getattr(client, "ledger", None)
+        if ledger is not None:
+            try:
+                ledger.save(
+                    _ledger_path(settings),
+                    run_id=record.get("run_id") or uuid.uuid4().hex,
+                    command="run" if with_match else "scan",
+                    extra=record.get("summary"),
+                    deferred=record.get("deferred"),
+                )
+            except (OSError, sqlite3.Error) as exc:
+                logger.warning("could not write the Drive request ledger: %s", exc)
+
+
+def _drive_check(
+    settings: Settings, dsettings: DriveSettings, items: Sequence[DriveItem]
+) -> Callable[[FaceIndex, Sequence[RefFace]], bool]:
+    """``_fully_cached_index`` hook: every Drive item has a usable cached row and no Tier 1 row
+    needs a full-resolution check (so no engine and no request are needed)."""
+    from photos_search.enroll import build_gallery
+    from photos_search.sources.base import DriveTier
+    from photos_search.tiered import pending_escalations, resolve_variants
+
+    def check(index: FaceIndex, refs: Sequence[RefFace]) -> bool:
+        variants, tiers = resolve_variants(index, items)
+        if len(variants) != len(items):
+            return False
+        if dsettings.drive_tier is DriveTier.FULL and any(
+            t is AnalysisTier.THUMBNAIL for t in tiers.values()
+        ):
+            return False
+        if not any(t is AnalysisTier.THUMBNAIL for t in tiers.values()):
+            return True
+        if not any(r.usable for r in refs):
+            return False
+        gallery = build_gallery(refs, flip_augment=settings.flip_augment)
+        pending = pending_escalations(
+            index,
+            items,
+            variants,
+            tiers,
+            gallery,
+            dsettings,
+            threshold=settings.threshold,
+            review_threshold=settings.review_threshold,
+            min_face_px=settings.min_face_px,
+            det_thresh=settings.det_thresh,
+            max_side=settings.max_side,
+        )
+        return not pending
+
+    return check
 
 
 def _drive_run_body(
@@ -1364,22 +1603,29 @@ def _drive_run_body(
     inputs_explicit: bool,
     t0: float,
     with_match: bool,
+    record: dict[str, Any],
 ) -> None:
+    from photos_search.sources.base import HostClass
+    from photos_search.sources.ledger import load_deferred
+    from photos_search.sources.spool import Spool
+    from photos_search.tiered import resolve_variants, run_tiers
+
     sources, n_root_failed = _resolve_sources(links, client, dsettings, stop)
     local, local_scanned = _drive_local_records(settings, inputs_explicit=inputs_explicit)
     _discover_all(sources)
     views = [_view_of(s) for s in sources]
     unique, owners = _unique_drive_records(views)
     has_skips = any(v.skips for v in views)
+    tv = _TierView({}, {}, {}, {})
 
     def fatal_exit() -> None:
         errors = [s.fatal for s in sources if s.fatal is not None]
         breaker = client.breaker.error
         if breaker is not None:
-            reason = str(breaker.reason)
-            n = sum(1 for f in _merged_failures(sources).values() if f.reason == reason)
+            n = len(tv.deferred)
             logger.error(
-                "Google Drive: %s; %d files were not downloaded because of it (see report.csv)",
+                "Google Drive: %s; %d files were deferred because of it (see report.csv); "
+                "re-run later to finish them",
                 breaker.message,
                 n,
             )
@@ -1397,78 +1643,163 @@ def _drive_run_body(
         fatal_exit()
         return
 
-    engine: FaceEngine | None = None
-    cached = _fully_cached_index(settings, [*local, *unique]) if with_match else None
-    if cached is None:
-        engine = _make_engine(settings)
-    with cached.index if cached else _open_index(settings, _require(engine)) as index:
-        if with_match:
-            if cached is not None:
-                index.prune_missing(settings.refs, cached.ref_records)
-                gallery: Gallery | None = _gallery_from_refs(settings, cached.refs)
-            else:
-                gallery = get_gallery(settings, index, engine=engine, allow_enroll=True)
-        else:
-            gallery = None
-        _persist_listings(index, sources)
-        if local:
-            index.prune_missing(settings.inputs, local)
-        fresh_ids = {str(r.path) for r in index.split_fresh(unique)[0]}
-        stats: PipelineStats | None = None
-        if engine is None:
-            if local:
-                stats = _all_cached_stats(len(local))
-            stats = _merge_stats(stats, _all_cached_stats(len(unique)))
-        else:
-            if local:
-                stats = _index_with_progress(settings, local, engine, index, "indexing")
-                if stats.interrupted:
-                    raise _interrupted(stats, t0)
-            dstats = _index_drive(settings, dsettings, unique, owners, engine, index, stop)
-            stats = _merge_stats(stats, dstats)
-            if dstats.interrupted:
-                raise _interrupted(stats, t0)
-        failures = _merged_failures(sources)
-        outcome: _DriveOutcome | None = None
-        if gallery is not None:
-            by_root = {s.root.root_id: s for s in sources}
-
-            def downloader(v: _RootView) -> DriveDownloader | None:
-                return None if client.breaker.is_open else by_root[v.root.root_id]
-
-            def run_hint(v: _RootView) -> str:
-                err = client.breaker.error
-                why = (
-                    "Google Drive is unavailable" if err is None else f"Google Drive: {err.message}"
-                )
-                # Exports happen only in ``run`` (``scan`` never matches or exports).
-                return f"{why}; re-run 'photos-search run --drive {v.root.url}' later"
-
-            t_match = time.perf_counter()
-            outcome = _drive_match_report_export(
-                settings,
-                index,
-                gallery,
-                local,
-                views,
-                failures,
-                downloader,
-                local_scanned=local_scanned,
-                not_exported_hint=run_hint,
+    previously_deferred = set(load_deferred(_ledger_path(settings)))
+    spool = Spool(settings.cache_path.parent, budget_bytes=dsettings.spool_bytes)
+    record["run_id"] = spool.run_id
+    for src in sources:
+        src.attach_spool(spool)
+    try:
+        engine: FaceEngine | None = None
+        cached = (
+            _fully_cached_index(
+                settings, [*local], drive_check=_drive_check(settings, dsettings, unique)
             )
-            logger.info("match+export %.3f s", time.perf_counter() - t_match)
+            if with_match
+            else None
+        )
+        if cached is None:
+            engine = _make_engine(settings)
+        with cached.index if cached else _open_index(settings, _require(engine)) as index:
+            if with_match:
+                if cached is not None:
+                    index.prune_missing(settings.refs, cached.ref_records)
+                    gallery: Gallery | None = _gallery_from_refs(settings, cached.refs)
+                else:
+                    gallery = get_gallery(settings, index, engine=engine, allow_enroll=True)
+            else:
+                gallery = None
+            _persist_listings(index, sources)
+            if local:
+                index.prune_missing(settings.inputs, local)
+            before, _tiers_before = resolve_variants(index, unique)
+            fresh_ids = set(before)
+            stats: PipelineStats | None = None
+            if engine is None:
+                if local:
+                    stats = _all_cached_stats(len(local))
+                stats = _merge_stats(stats, _all_cached_stats(len(unique)))
+                variants, tiers = resolve_variants(index, unique)
+                tv = _TierView(variants, tiers, {}, {})
+            else:
+                if local:
+                    stats = _index_with_progress(settings, local, engine, index, "indexing")
+                    if stats.interrupted:
+                        raise _interrupted(stats, t0)
+                workers = 0 if settings.workers == 0 else dsettings.concurrency
+                out = run_tiers(
+                    unique,
+                    owners,
+                    index=index,
+                    engine=engine,
+                    gallery=gallery,
+                    dsettings=dsettings,
+                    client=client,
+                    spool=spool,
+                    stop=stop,
+                    progress=_progress,
+                    max_side=settings.max_side,
+                    workers=workers,
+                    decode_limit=max(1, settings.workers),
+                    batch_size=settings.batch_size,
+                    threshold=settings.threshold,
+                    review_threshold=settings.review_threshold,
+                    min_face_px=settings.min_face_px,
+                    det_thresh=settings.det_thresh,
+                    previously_deferred=previously_deferred,
+                )
+                tv = _TierView(
+                    out.variants,
+                    out.tiers,
+                    out.deferred,
+                    out.failures,
+                    out.escalated,
+                    out.n_tier1,
+                    out.n_tier2,
+                )
+                record["deferred"] = dict(out.deferred)
+                dstats = out.stats if out.stats is not None else _all_cached_stats(len(unique))
+                if out.stats is not None:
+                    dstats = dataclasses.replace(
+                        dstats, n_total=len(unique), n_cached=len(fresh_ids)
+                    )
+                stats = _merge_stats(stats, dstats)
+                if out.interrupted:
+                    record["summary"] = {"interrupted": True}
+                    raise _interrupted(stats, t0)
+            outcome: _DriveOutcome | None = None
+            if gallery is not None:
+                by_root = {s.root.root_id: s for s in sources}
+
+                def downloader(v: _RootView) -> DriveDownloader | None:
+                    media_open = (
+                        client.breaker.global_error is not None
+                        or client.breaker_for(HostClass.MEDIA).is_open
+                    )
+                    if media_open and len(spool) == 0:
+                        return None
+                    return by_root[v.root.root_id]
+
+                def run_hint(v: _RootView) -> str:
+                    err = client.breaker.error
+                    why = (
+                        "Google Drive is unavailable"
+                        if err is None
+                        else f"Google Drive: {err.message}"
+                    )
+                    # Exports happen only in ``run`` (``scan`` never matches or exports).
+                    return f"{why}; re-run 'photos-search run --drive {v.root.url}' later"
+
+                t_match = time.perf_counter()
+                outcome = _drive_match_report_export(
+                    settings,
+                    dsettings,
+                    index,
+                    gallery,
+                    local,
+                    views,
+                    tv,
+                    downloader,
+                    local_scanned=local_scanned,
+                    not_exported_hint=run_hint,
+                )
+                logger.info("match+export %.3f s", time.perf_counter() - t_match)
+    finally:
+        spool.close()
+    elapsed = time.perf_counter() - t0
+    visible = None
+    if outcome is not None:
+        visible = [
+            deferred_placeholder
+            for deferred_placeholder in outcome.results
+            if str(deferred_placeholder.abs_path) not in tv.deferred
+        ]
     _print_summary(
-        results=None if outcome is None else outcome.results,
+        results=None if visible is None else visible,
         stats=stats,
-        elapsed_s=time.perf_counter() - t0,
+        elapsed_s=elapsed,
         export=None if outcome is None else outcome.local_export,
     )
     _print_drive_lines(
         views,
         None if outcome is None else outcome.drive_exports,
         fresh_ids=fresh_ids,
-        failures=failures,
+        tv=tv,
+        results=None if outcome is None else outcome.results,
+        ledger=client.ledger,
+        elapsed_s=elapsed,
     )
+    record["summary"] = {
+        "images": len(unique),
+        "deferred": len(tv.deferred),
+        "tiers": {
+            t: sum(1 for x in tv.tiers.values() if str(x) == t) for t in ("full", "thumbnail")
+        },
+        "tier1_attempted": tv.n_tier1,
+        "tier2_attempted": tv.n_tier2,
+        "escalated": len(tv.escalated),
+        "elapsed_s": round(elapsed, 3),
+        "spool_exports": spool.n_copies,
+    }
     fatal_exit()
 
 
@@ -1481,7 +1812,10 @@ def _drive_match(
     t0: float,
 ) -> None:
     """``match --drive``: offline from the cache (DESIGN §5.3). Never lists, decodes or
-    prunes; exports that need a download use the key when configured (best-effort)."""
+    prunes; exports that need a download use the key when configured (best-effort). Tier 1
+    rows that still need a full-resolution check are reported ``deferred``."""
+    from photos_search.tiered import DEFERRED_FULL_CHECK, pending_escalations, resolve_variants
+
     dsettings = load_drive_settings(overrides)
     if not settings.cache_path.is_file():
         raise CacheError(
@@ -1535,6 +1869,26 @@ def _drive_match(
             if not local and not any(v.items or v.skips for v in views):
                 _keep_previous_drive_outputs(t0)
                 return
+            all_items: dict[str, DriveItem] = {}
+            for v in views:
+                for sid, it in v.items.items():
+                    all_items.setdefault(sid, it)
+            unique = list(all_items.values())
+            variants, tiers = resolve_variants(index, unique)
+            pending = pending_escalations(
+                index,
+                unique,
+                variants,
+                tiers,
+                gallery,
+                dsettings,
+                threshold=settings.threshold,
+                review_threshold=settings.review_threshold,
+                min_face_px=settings.min_face_px,
+                det_thresh=settings.det_thresh,
+                max_side=settings.max_side,
+            )
+            tv = _TierView(variants, tiers, dict.fromkeys(pending, DEFERRED_FULL_CHECK), {})
             lookup = _load_key()
             downloader: DriveDownloader | None = None
             if lookup.configured:
@@ -1562,11 +1916,12 @@ def _drive_match(
 
             outcome = _drive_match_report_export(
                 settings,
+                dsettings,
                 index,
                 gallery,
                 local,
                 views,
-                {},
+                tv,
                 pick,
                 local_scanned=local_scanned,
                 not_exported_hint=match_hint,
@@ -1577,7 +1932,11 @@ def _drive_match(
     finally:
         if client is not None:
             client.close()
-    missing = {str(r.abs_path) for r in outcome.results if r.error == NOT_INDEXED_ERROR}
+    missing = {
+        str(r.abs_path)
+        for r in outcome.results
+        if r.error == NOT_INDEXED_ERROR and str(r.abs_path) not in tv.deferred
+    }
     n_local_missing = sum(1 for rec in local if str(rec.path) in missing)
     if n_local_missing:
         err_console.print(
@@ -1593,13 +1952,29 @@ def _drive_match(
                 style="yellow",
                 stderr=True,
             )
+        n_pending = sum(1 for sid in v.items if sid in tv.deferred)
+        if n_pending:
+            _say(
+                f'note: {n_pending} Google Drive images of "{v.root.name}" still need a '
+                f"full-resolution check (deferred); run 'photos-search run --drive {v.root.url}'",
+                style="yellow",
+                stderr=True,
+            )
     _print_summary(
-        results=outcome.results,
+        results=[r for r in outcome.results if str(r.abs_path) not in tv.deferred],
         stats=None,
         elapsed_s=time.perf_counter() - t0,
         export=outcome.local_export,
     )
-    _print_drive_lines(views, outcome.drive_exports, fresh_ids=None, failures={})
+    _print_drive_lines(
+        views,
+        outcome.drive_exports,
+        fresh_ids=None,
+        tv=tv,
+        results=outcome.results,
+        ledger=None,
+        elapsed_s=time.perf_counter() - t0,
+    )
 
 
 def _drive_doctor_rows() -> list[tuple[str, str]]:
@@ -1665,6 +2040,30 @@ def _ls_document(src: DriveSource) -> dict[str, Any]:
         ],
         "complete": lst.complete,
         "incomplete_reasons": list(lst.incomplete_reasons),
+        "thumbnails": _thumbnail_availability(src),
+    }
+
+
+def _thumbnail_availability(src: DriveSource) -> dict[str, int]:
+    """Counts only (the links themselves are capability URLs and are never shown)."""
+    from photos_search.sources.drive_client import thumbnail_url
+
+    items = list(src.items.values())
+    usable = 0
+    for it in items:
+        if it.thumbnail_link is None:
+            continue
+        try:
+            thumbnail_url(it.thumbnail_link.get_url(), 1600)
+        except ValueError:
+            continue
+        usable += 1
+    return {
+        "images": len(items),
+        "with_link": sum(1 for it in items if it.thumbnail_link is not None),
+        "usable_link": usable,
+        "with_size": sum(1 for it in items if it.dims_known),
+        "with_rotation": sum(1 for it in items if (it.rotation or 0) != 0),
     }
 
 
@@ -1752,6 +2151,11 @@ def drive_ls(
             )
             if verbose:
                 lines.extend(f"  {s.reason}: {s.drive_path}" for s in lst.skipped[:20])
+            th = doc["thumbnails"]
+            lines.append(
+                f"thumbnails:  {th['usable_link']}/{th['images']} usable links, "
+                f"{th['with_size']} with image size, {th['with_rotation']} rotated"
+            )
             lines.append(f"errors:      {len(lst.errors)}")
             lines.extend(f"  {e.drive_path or '/'}: {e.message}" for e in lst.errors)
             lines.append(
@@ -1764,6 +2168,49 @@ def drive_ls(
             raise typer.Exit(EXIT_FATAL)
         if not lst.complete:
             raise typer.Exit(EXIT_INCOMPLETE)
+
+
+@drive_app.command("stats")
+def drive_stats(
+    runs: Annotated[int, typer.Option("--runs", min=1, max=100, help="How many runs.")] = 5,
+    cache_dir: CacheDirOpt = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print as JSON.")] = False,
+    verbose: VerboseOpt = False,
+) -> None:
+    """Request ledger of the last Drive runs (counts only; no network, no file names)."""
+    from photos_search.sources.ledger import load_runs
+
+    with _guard(verbose):
+        settings = _settings(cache_dir=cache_dir, verbose=verbose)
+        rows = load_runs(_ledger_path(settings), runs)
+        if json_out:
+            typer.echo(json.dumps(rows, indent=2, sort_keys=True))
+            return
+        if not rows:
+            typer.echo("no Google Drive runs recorded yet")
+            return
+        table = Table(title="Google Drive requests (newest first)")
+        for col in ("started", "command", "requests", "api", "thumb", "media", "429", "blocks"):
+            table.add_column(col, justify="left" if col in ("started", "command") else "right")
+        table.add_column("images / deferred / escalated", justify="right")
+        for row in rows:
+            doc = row["summary"]
+            led = doc.get("ledger", {})
+            hosts = led.get("by_host", {})
+            started = datetime.fromtimestamp(row["started_at"]).strftime("%Y-%m-%d %H:%M")
+            table.add_row(
+                started,
+                str(row["command"]),
+                str(led.get("n_requests", 0)),
+                str(hosts.get("api", 0)),
+                str(hosts.get("thumb", 0)),
+                str(hosts.get("media", 0)),
+                str(led.get("n_429", 0)),
+                str(led.get("blocks", 0)),
+                f"{doc.get('images', '?')} / {doc.get('deferred', '?')} / "
+                f"{doc.get('escalated', '?')}",
+            )
+        console.print(table)
 
 
 # ------------------------------------------------------------------------------ commands
@@ -1793,6 +2240,11 @@ def run(
     drive_max_files: DriveMaxFilesOpt = None,
     drive_max_depth: DriveMaxDepthOpt = None,
     drive_timeout: DriveTimeoutOpt = None,
+    drive_tier: DriveTierOpt = None,
+    drive_thumb_size: DriveThumbSizeOpt = None,
+    drive_escalate_band: DriveEscalateBandOpt = None,
+    drive_wait_on_block: DriveWaitOnBlockOpt = None,
+    drive_max_requests: DriveMaxRequestsOpt = None,
 ) -> None:
     """Enroll refs, index inputs incrementally, match, export, and write reports."""
     t0 = time.perf_counter()
@@ -1933,6 +2385,11 @@ def scan(
     drive_max_files: DriveMaxFilesOpt = None,
     drive_max_depth: DriveMaxDepthOpt = None,
     drive_timeout: DriveTimeoutOpt = None,
+    drive_tier: DriveTierOpt = None,
+    drive_thumb_size: DriveThumbSizeOpt = None,
+    drive_escalate_band: DriveEscalateBandOpt = None,
+    drive_wait_on_block: DriveWaitOnBlockOpt = None,
+    drive_max_requests: DriveMaxRequestsOpt = None,
 ) -> None:
     """Scan and index inputs into the cache (no matching)."""
     t0 = time.perf_counter()

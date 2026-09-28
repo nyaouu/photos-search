@@ -757,7 +757,7 @@ def _place_one(
                 if not was_adopted:
                     ex.c.skipped += 1
                 return
-            if ex.circuit_open:
+            if ex.circuit_open and not _has_local(ex, item):
                 ex.new_entries[key] = entry  # still ours, previous version
                 ex.c.report_only += 1
                 return
@@ -791,7 +791,7 @@ def _place_one(
             ex.c.moved += 1
             ex.prune_dirs(src.parent, src_key.split("/", 1)[0])
             return
-        if ex.circuit_open:
+        if ex.circuit_open and not _has_local(ex, item):
             ex.c.report_only += 1
             return
         if _download(ex, key, item, dest, old=None):
@@ -872,6 +872,17 @@ def _adopt_case_alias(
         logger.info("Drive export %s renamed to %s (case change)", safe_text(k), safe_text(key))
         return adopted
     return None
+
+
+def _has_local(ex: _RootExporter, item: DriveItem) -> bool:
+    """The downloader can serve ``item`` without a request (the T4 spool; review CR-8)."""
+    has_local = getattr(ex.downloader, "has_local", None)
+    if has_local is None:
+        return False
+    try:
+        return bool(has_local(item))
+    except Exception:  # a broken hook never breaks the export
+        return False
 
 
 def _download(

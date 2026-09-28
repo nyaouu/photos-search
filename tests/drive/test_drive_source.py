@@ -618,6 +618,9 @@ def test_fetch_cancelled_is_suppressed(router: respx.MockRouter) -> None:
 
 
 def test_fetch_download_quota_is_item_error(router: respx.MockRouter) -> None:
+    """Since ADR-042 (ADR-050) ``downloadQuotaExceeded`` is a MEDIA hard block: the first file
+    reports it once, the next media fetch fails fast without a request, and listing/metadata
+    (the API class) keep working."""
     fake = tree()
     fake.fail("media", ident("a"), error_response(403, "error_403_download_quota.json"))
     source, client = build(router, fake)
@@ -625,9 +628,14 @@ def test_fetch_download_quota_is_item_error(router: respx.MockRouter) -> None:
     with pytest.raises(FetchError) as info:
         source.fetch(items[0].record)
     assert info.value.reason == "download_quota_exceeded" and not info.value.suppressed
-    assert not client.breaker.is_open
-    with source.fetch(items[1].record) as blob:
-        assert blob.data
+    assert client.breaker.is_open and client.breaker.global_error is None
+    n = len(router.calls)
+    with pytest.raises(FetchError) as info2:
+        source.fetch(items[1].record)
+    assert info2.value.suppressed and info2.value.reason == "download_quota_exceeded"
+    assert len(router.calls) == n
+    client.get_metadata(ident("a"))
+    assert len(router.calls) == n + 1
 
 
 def test_download_to_via_source(router: respx.MockRouter, tmp_path: Path) -> None:

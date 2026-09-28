@@ -217,7 +217,8 @@ def test_breaker_count_and_run_hint(env: Env) -> None:
     assert r.exit_code == 1, r.output
     flat = " ".join(r.output.split())
     # IMG_top failed on its own (not_found); maybe.png opened the breaker; 2 more were skipped.
-    assert "3 files were not downloaded because of it" in flat
+    # ADR-050: the opener and the skipped ones are deferred (3), IMG_top is a final error.
+    assert "3 files were deferred because of it" in flat
     assert "offline or no API key" not in flat
 
 

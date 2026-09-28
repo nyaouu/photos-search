@@ -9,6 +9,11 @@ always decode frame 0 only; other frames are never loaded.
 the same for in-memory data (Drive source) and runs exactly the same decode statements. Any
 change to the decoded output (orientation, draft policy, resize filter, colour conversion)
 requires bumping ``engine.PIPELINE_VERSION``.
+
+``decode_thumbnail`` decodes a Drive thumbnail (tiered analysis, docs/tiered/DESIGN.md §5.2) with
+the same core, plus a pixel cap checked before any pixel is loaded, an optional metadata
+rotation and a scale expressed against the ORIGINAL file's size (``ThumbHint``), so faces map
+back to original pixels. ``probe_image_size`` and ``sniff_thumbnail_format`` inspect headers only.
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ import numpy as np
 import pillow_heif
 from PIL import Image, ImageCms, ImageOps, UnidentifiedImageError
 
+from photos_search.sources.base import THUMB_IMAGE_MAGIC, ThumbHint, ThumbOrientation
 from photos_search.types import DecodedImage, DecodeFailure, DecodeResult, ImageRecord, UInt8Array
 
 __all__ = [
@@ -33,10 +39,13 @@ __all__ = [
     "MAX_IMAGE_PIXELS",
     "decode_bytes",
     "decode_image",
+    "decode_thumbnail",
     "is_image_file",
     "iter_images",
     "load_bgr",
+    "probe_image_size",
     "scan_images",
+    "sniff_thumbnail_format",
 ]
 
 log = logging.getLogger(__name__)
@@ -217,9 +226,17 @@ def _check_max_side(max_side: int) -> None:
 
 
 def _decode_opened(
-    open_fn: Callable[[], Image.Image], n_bytes: int, suffix: str, max_side: int
+    open_fn: Callable[[], Image.Image],
+    n_bytes: int,
+    suffix: str,
+    max_side: int,
+    *,
+    pixel_cap: int | None = None,
 ) -> tuple[UInt8Array, float, int, int]:
     """Shared decode core. ``suffix`` is lower-cased and drives the MPO draft rule.
+
+    ``pixel_cap`` (thumbnails only) refuses frames with more pixels, before ``load()``. The
+    default ``None`` adds no check, so local and ``decode_bytes`` output is unchanged.
 
     Returns (BGR image, scale, orig_w, orig_h). Raises on any problem.
     """
@@ -235,6 +252,8 @@ def _decode_opened(
             raise ValueError(f"invalid image size {raw_w}x{raw_h}")
         if raw_w * raw_h > MAX_IMAGE_PIXELS:
             raise ValueError(f"image too large: {raw_w}x{raw_h} px")
+        if pixel_cap is not None and raw_w * raw_h > pixel_cap:
+            raise ValueError(f"thumbnail too large: {raw_w}x{raw_h} px (cap {pixel_cap} px)")
         raw_long = max(raw_w, raw_h)
 
         drafted = False
@@ -285,7 +304,12 @@ def _decode(path: Path, max_side: int) -> tuple[UInt8Array, float, int, int]:
 
 
 def _decode_data(
-    record: ImageRecord, data: bytes, max_side: int, suffix: str | None
+    record: ImageRecord,
+    data: bytes,
+    max_side: int,
+    suffix: str | None,
+    *,
+    pixel_cap: int | None = None,
 ) -> tuple[UInt8Array, float, int, int]:
     """Decode in-memory ``data`` for ``record``; same statements as ``_decode``."""
     _check_max_side(max_side)
@@ -301,7 +325,7 @@ def _decode_data(
                 f"cannot identify image file {os.fspath(record.path)!r}"
             ) from None
 
-    return _decode_opened(open_fn, len(data), sfx, max_side)
+    return _decode_opened(open_fn, len(data), sfx, max_side, pixel_cap=pixel_cap)
 
 
 def _failure(record: ImageRecord, exc: Exception) -> DecodeFailure:
@@ -342,3 +366,135 @@ def decode_bytes(
 def load_bgr(path: Path, max_side: int) -> tuple[UInt8Array, float, int, int]:
     """Same as ``decode_image`` but raises. Returns (image, scale, orig_w, orig_h)."""
     return _decode(path, max_side)
+
+
+# --------------------------------------------------------------------------------------------
+# Drive thumbnails (tiered analysis, docs/tiered/DESIGN.md §5.2, ADR-040/044/049)
+# --------------------------------------------------------------------------------------------
+
+_THUMB_SUFFIX = ".jpg"
+"""Suffix passed to the decode core for every thumbnail: the thumbnail's own content drives the
+format, not the original's name (only the legacy MPO draft rule reads the suffix)."""
+
+
+def _thumb_pixel_cap(max_side: int, requested_px: int) -> int:
+    """``(2 * requested_px)**2`` when a size was requested, else ``(2 * max_side)**2``."""
+    side = requested_px if requested_px > 0 else max_side
+    return (2 * side) ** 2
+
+
+def _thumb_rotation(hint: ThumbHint) -> int:
+    """Clockwise quarter turns to apply: ``hint.rotation`` in {1, 2, 3} under ``"metadata"``."""
+    if hint.orientation != ThumbOrientation.METADATA:
+        return 0
+    rot = hint.rotation
+    if isinstance(rot, bool) or not isinstance(rot, int) or rot not in (1, 2, 3):
+        return 0
+    return rot
+
+
+def _decode_thumb(
+    record: ImageRecord, data: bytes, max_side: int, hint: ThumbHint
+) -> tuple[UInt8Array, float, int, int]:
+    orig_long = max(int(hint.orig_width), int(hint.orig_height))
+    orig_short = min(int(hint.orig_width), int(hint.orig_height))
+    if orig_long <= 0:
+        raise ValueError("unknown original size")
+    cap = _thumb_pixel_cap(max_side, int(hint.requested_px))
+    bgr, _, _, _ = _decode_data(record, data, max_side, _THUMB_SUFFIX, pixel_cap=cap)
+    rot = _thumb_rotation(hint)
+    if rot:
+        bgr = np.ascontiguousarray(np.rot90(bgr, k=-rot), dtype=np.uint8)
+    h, w = bgr.shape[:2]
+    if orig_short <= 0:
+        # Only the long side is known: take the short side from the thumbnail's aspect.
+        orig_short = max(1, round(orig_long * min(w, h) / max(w, h)))
+    if w >= h:
+        orig_w, orig_h = orig_long, orig_short
+    else:
+        orig_w, orig_h = orig_short, orig_long
+    # Not clamped at 1: a thumbnail larger than the metadata size gives scale > 1, and
+    # ``Detection.to_face(emb, scale)`` (which divides by scale) still lands in original pixels.
+    scale = max(w, h) / orig_long
+    return bgr, scale, orig_w, orig_h
+
+
+def decode_thumbnail(
+    record: ImageRecord, data: bytes, max_side: int, hint: ThumbHint
+) -> DecodeResult:
+    """Decode a Drive thumbnail for ``record``; never raises (except KeyboardInterrupt /
+    SystemExit).
+
+    Same decode core as ``decode_bytes`` (EXIF, colour, draft, ``INTER_AREA`` reduction to
+    ``max_side``) with suffix ``.jpg``. Before any pixel is loaded, images above
+    ``(2 * hint.requested_px)**2`` pixels (``(2 * max_side)**2`` when ``requested_px <= 0``) are
+    refused. Under ``hint.orientation == "metadata"`` the decoded image is rotated clockwise by
+    ``hint.rotation * 90`` degrees (rotation 1, 2 or 3; anything else: no rotation).
+
+    ``scale = decoded_long / orig_long`` from the hint (NOT clamped at 1: a thumbnail larger than
+    the metadata size gives scale > 1). ``orig_width`` / ``orig_height`` are the original's long
+    and short sides, arranged like the decoded image's aspect, so ``Detection.to_face(emb,
+    scale)`` gives faces in original pixels. ``orig_long <= 0`` gives
+    ``DecodeFailure("ValueError: unknown original size")``; a missing short side (<= 0) is
+    derived from the thumbnail's aspect.
+    """
+    try:
+        image, scale, orig_w, orig_h = _decode_thumb(record, data, max_side, hint)
+    except Exception as exc:
+        return _failure(record, exc)
+    return DecodedImage(
+        record=record, image=image, scale=scale, orig_width=orig_w, orig_height=orig_h
+    )
+
+
+_SWAPPING_ORIENTATIONS = frozenset({5, 6, 7, 8})
+
+
+def _exif_orientation(img: Image.Image) -> int:
+    """EXIF orientation from the header's raw EXIF block only (``getexif()`` may load pixels
+    for PNG); 1 when absent or unreadable."""
+    raw = img.info.get("exif")
+    if not isinstance(raw, bytes | bytearray) or not raw:
+        return 1
+    try:
+        exif = Image.Exif()
+        exif.load(bytes(raw))
+        value = exif.get(_EXIF_ORIENTATION, 1)
+    except Exception:
+        return 1
+    return value if isinstance(value, int) else 1
+
+
+def probe_image_size(data: bytes) -> tuple[int, int] | None:
+    """Header-only (width, height) of ``data`` with EXIF orientation applied (5-8 swap the
+    axes); ``None`` on any failure. Never decodes pixels."""
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            w, h = img.size
+            if w <= 0 or h <= 0:
+                return None
+            if _exif_orientation(img) in _SWAPPING_ORIENTATIONS:
+                w, h = h, w
+            return int(w), int(h)
+    except Exception:
+        return None
+
+
+_MAGIC_FORMAT: dict[bytes, str] = {
+    b"\xff\xd8\xff": "jpeg",
+    b"\x89PNG\r\n\x1a\n": "png",
+    b"GIF87a": "gif",
+    b"GIF89a": "gif",
+}
+
+
+def sniff_thumbnail_format(data: bytes) -> str | None:
+    """``"jpeg"`` / ``"png"`` / ``"gif"`` / ``"webp"`` from the body signature
+    (``THUMB_IMAGE_MAGIC`` plus ``RIFF....WEBP``), else ``None``."""
+    head = bytes(data[:16])
+    for magic in THUMB_IMAGE_MAGIC:
+        if head.startswith(magic):
+            return _MAGIC_FORMAT.get(magic)
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    return None

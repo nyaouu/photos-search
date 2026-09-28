@@ -250,9 +250,16 @@ def load_settings(
     return settings
 
 
+_FIELD_TYPES: dict[object, type] = {
+    "float": float,
+    float: float,
+    "bool": bool,
+    bool: bool,
+    "str": str,
+    str: str,
+}
 _DRIVE_FIELDS: dict[str, type] = {
-    f.name: (float if f.type in ("float", float) else int)
-    for f in dataclasses.fields(DriveSettings)
+    f.name: _FIELD_TYPES.get(f.type, int) for f in dataclasses.fields(DriveSettings)
 }
 DRIVE_KEY_IN_CONFIG_MESSAGE = (
     "the Drive API key must not be stored in photos-search.toml; use "
@@ -260,11 +267,20 @@ DRIVE_KEY_IN_CONFIG_MESSAGE = (
 )
 
 
-def _coerce_drive(key: str, value: Any, source: str) -> int | float:
+def _coerce_drive(key: str, value: Any, source: str) -> int | float | bool | str:
     if key not in _DRIVE_FIELDS:
         if "key" in key.casefold():
             raise ConfigError(DRIVE_KEY_IN_CONFIG_MESSAGE)  # never echo the value
         raise ConfigError(f"unknown drive setting {key!r} in {source}")
+    kind = _DRIVE_FIELDS[key]
+    if kind is bool:
+        if isinstance(value, bool):
+            return value
+        raise ConfigError(f"drive setting {key!r} in {source} must be true or false")
+    if kind is str:
+        if isinstance(value, str):
+            return value
+        raise ConfigError(f"drive setting {key!r} in {source} must be a string")
     if isinstance(value, bool):
         raise ConfigError(f"drive setting {key!r} in {source} must be a number")
     if _DRIVE_FIELDS[key] is int:

@@ -26,7 +26,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
-from typing import Final
+from typing import Any, Final
 
 import httpx
 
@@ -40,9 +40,14 @@ __all__ = [
     "ALLOWED_REDIRECT_DOMAIN",
     "MAX_REDIRECTS",
     "REDIRECT_STATUSES",
+    "Admission",
     "ByteBudget",
+    "HostController",
+    "PacingConfig",
     "RedirectRefused",
+    "RequestBudget",
     "Reservation",
+    "RetryBudget",
     "RetryPolicy",
     "TokenBucket",
     "build_httpx_client",
@@ -115,6 +120,335 @@ class TokenBucket:
                 time.sleep(wait)
             elif cancel.wait(wait):
                 raise DriveCancelled()
+
+
+# --------------------------------------------------------------------------------------------
+# Per-host-class pacing, AIMD concurrency and breaker (docs/tiered/DESIGN.md §7-8, ADR-042/045)
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class PacingConfig:
+    rate_per_s: float
+    burst: int
+    start: int
+    max_limit: int
+    jitter: float = 0.25
+    increase_after: int = 20
+    wait_on_block_s: float = 0.0
+    byte_rate: float = 0.0
+    """Bytes per second (0 = no byte-rate cap)."""
+    fail_streak: int = 0
+    """Open the breaker after this many item failures in a row (0 = off; THUMB uses 5)."""
+    fail_ratio: float = 0.0
+    """... or when failures exceed this share of at least ``fail_min_attempts`` (0 = off)."""
+    fail_min_attempts: int = 20
+
+
+class Admission:
+    """One admitted request of a ``HostController`` (``finish`` exactly once)."""
+
+    __slots__ = ("_done", "probe")
+
+    def __init__(self, probe: bool) -> None:
+        self.probe = probe
+        self._done = False
+
+
+class HostController:
+    """Admission control for one host class.
+
+    ``admit(cancel)`` blocks (in ``POLL_S`` slices, cancel-aware) until: the class breaker allows
+    it (or this caller is the single wait-on-block probe), any class-wide pause set by another
+    thread is over, the AIMD limit has room, and a token is available (plus jitter when it had
+    to wait). ``finish(admission, ok=...)`` releases the slot. Outcome hooks: ``on_healthy``
+    (AIMD increase), ``on_rate_limited`` (multiplicative decrease + class pause), and the item
+    failure counters for the THUMB failure breaker. Breaker trips go through ``trip``.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        config: PacingConfig,
+        breaker: Any,
+        *,
+        rng: random.Random,
+        wait: Callable[[float], None],
+        max_pause_s: float,
+        clock: Callable[[], float] = time.monotonic,
+        on_event: Callable[[str, str, str], None] | None = None,
+    ) -> None:
+        if config.start < 1 or config.max_limit < config.start:
+            raise ValueError("pacing start must be >= 1 and <= max_limit")
+        self.name = name
+        self._cfg = config
+        self._breaker = breaker
+        self._rng = rng
+        self._wait = wait
+        self._max_pause = max_pause_s
+        self._clock = clock
+        self._on_event = on_event
+        self._bucket = TokenBucket(config.rate_per_s, config.burst, clock=clock)
+        self._cond = threading.Condition()
+        self._limit = config.start
+        self._in_flight = 0
+        self._healthy = 0
+        self._pause_until = 0.0
+        self._pause_owner: int | None = None
+        # wait-on-block state: "closed" -> "waiting" -> "probing" -> "closed" | "failed"
+        self._block_state = "closed"
+        self._opened_at = 0.0
+        self._waited = False
+        self._fail_streak = 0
+        self._fail_n = 0
+        self._attempts = 0
+        self._byte_bucket = (
+            TokenBucket(config.byte_rate, max(1, int(config.byte_rate)), clock=clock)
+            if config.byte_rate > 0
+            else None
+        )
+
+    # -- introspection -------------------------------------------------------------------------
+
+    @property
+    def limit(self) -> int:
+        with self._cond:
+            return self._limit
+
+    @property
+    def in_flight(self) -> int:
+        with self._cond:
+            return self._in_flight
+
+    @property
+    def breaker(self) -> Any:
+        return self._breaker
+
+    @property
+    def rate(self) -> float:
+        return self._bucket._rate
+
+    # -- admission -------------------------------------------------------------------------------
+
+    def _check_cancel(self, cancel: threading.Event | None) -> None:
+        if cancel is not None and cancel.is_set():
+            raise DriveCancelled()
+
+    def _sleep_slice(self, seconds: float, cancel: threading.Event | None) -> None:
+        seconds = min(max(seconds, 0.0), POLL_S)
+        if cancel is None:
+            time.sleep(seconds)
+        elif cancel.wait(seconds):
+            raise DriveCancelled()
+
+    def _breaker_gate(self, cancel: threading.Event | None) -> bool:
+        """Return True when this caller is the probe. Raise ``DriveCircuitOpen`` when open."""
+        while True:
+            self._check_cancel(cancel)
+            err = self._breaker.error
+            if err is None:
+                return False
+            remaining = 0.0
+            with self._cond:
+                state = self._block_state
+                if state == "closed":
+                    if self._cfg.wait_on_block_s <= 0 or self._waited:
+                        self._block_state = "failed"
+                        state = "failed"
+                    else:
+                        self._block_state = "waiting"
+                        self._waited = True
+                        self._opened_at = self._clock()
+                        state = "waiting"
+                        if self._on_event:
+                            self._on_event(self.name, "wait", str(err.reason))
+                if state == "failed":
+                    self._breaker.check()  # raises DriveCircuitOpen
+                    return False  # pragma: no cover - check() raised
+                if state == "waiting":
+                    remaining = self._opened_at + self._cfg.wait_on_block_s - self._clock()
+                    if remaining <= 0:
+                        self._block_state = "probing"
+                        return True  # this caller is the single probe
+            if state == "waiting":
+                self._sleep_slice(remaining, cancel)
+                continue
+            # probing: everyone else waits for the outcome
+            self._sleep_slice(POLL_S, cancel)
+
+    def admit(self, cancel: threading.Event | None = None) -> Admission:
+        probe = self._breaker_gate(cancel)
+        me = threading.get_ident()
+        with self._cond:
+            pause = self._pause_until - self._clock()
+            owner = self._pause_owner
+        if pause > 0 and owner != me:
+            self._wait(min(pause, self._max_pause))
+        with self._cond:
+            while self._in_flight >= self._limit and not probe:
+                self._check_cancel(cancel)
+                self._cond.wait(POLL_S)
+            self._in_flight += 1
+        try:
+            waited = False
+            while True:
+                self._check_cancel(cancel)
+                wait = self._bucket.try_acquire()
+                if wait <= 0.0:
+                    break
+                waited = True
+                self._sleep_slice(wait, cancel)
+            if waited and self._cfg.jitter > 0:
+                extra = self._rng.uniform(0.0, self._cfg.jitter / self._bucket._rate)
+                while extra > 0:
+                    step = min(extra, POLL_S)
+                    self._sleep_slice(step, cancel)
+                    extra -= step
+        except BaseException:
+            self._release()
+            raise
+        return Admission(probe)
+
+    def _release(self) -> None:
+        with self._cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            self._cond.notify_all()
+
+    def finish(self, admission: Admission, *, ok: bool) -> None:
+        if admission._done:
+            return
+        admission._done = True
+        self._release()
+        if admission.probe:
+            with self._cond:
+                if ok:
+                    self._block_state = "closed"
+                    self._limit = 1
+                    self._healthy = 0
+                    self._bucket = TokenBucket(
+                        max(0.01, self._bucket._rate / 2),
+                        max(1, int(self._bucket._burst) // 2),
+                        clock=self._clock,
+                    )
+                else:
+                    self._block_state = "failed"
+            if ok:
+                self._breaker.reset()
+            if self._on_event:
+                self._on_event(self.name, "probe_ok" if ok else "probe_failed", "")
+
+    # -- outcomes --------------------------------------------------------------------------------
+
+    def on_healthy(self) -> None:
+        with self._cond:
+            self._healthy += 1
+            if self._healthy >= self._cfg.increase_after and self._limit < self._cfg.max_limit:
+                self._limit += 1
+                self._healthy = 0
+                self._cond.notify_all()
+
+    def on_rate_limited(self, pause_s: float) -> None:
+        """Multiplicative decrease and a class-wide pause of ``pause_s`` (capped)."""
+        with self._cond:
+            self._limit = max(1, self._limit // 2)
+            self._healthy = 0
+            until = self._clock() + min(max(pause_s, 0.0), self._max_pause)
+            if until > self._pause_until:
+                self._pause_until = until
+                self._pause_owner = threading.get_ident()
+
+    def trip(self, error: Any) -> bool:
+        opened = bool(self._breaker.trip(error))
+        if opened and self._on_event:
+            self._on_event(self.name, "open", str(error.reason))
+        return opened
+
+    def note_item(self, *, failed: bool, error: Any = None) -> bool:
+        """Count one item outcome for the failure breaker; True when it opened the breaker."""
+        cfg = self._cfg
+        if cfg.fail_streak <= 0 and cfg.fail_ratio <= 0:
+            return False
+        with self._cond:
+            self._attempts += 1
+            if failed:
+                self._fail_streak += 1
+                self._fail_n += 1
+            else:
+                self._fail_streak = 0
+            streak = cfg.fail_streak > 0 and self._fail_streak >= cfg.fail_streak
+            ratio = (
+                cfg.fail_ratio > 0
+                and self._attempts >= cfg.fail_min_attempts
+                and self._fail_n / self._attempts > cfg.fail_ratio
+            )
+        if failed and error is not None and (streak or ratio):
+            return self.trip(error)
+        return False
+
+    def throttle_bytes(self, n: int, cancel: threading.Event | None = None) -> None:
+        """Byte-rate cap (MEDIA ``media_mbps``): wait until ``n`` more bytes are allowed."""
+        bucket = self._byte_bucket
+        if bucket is None or n <= 0:
+            return
+        need = float(n)
+        while need > 0:
+            self._check_cancel(cancel)
+            take = min(need, bucket._burst)
+            with bucket._lock:
+                bucket._refill()
+                if bucket._tokens >= take:
+                    bucket._tokens -= take
+                    need -= take
+                    continue
+                wait = (take - bucket._tokens) / bucket._rate
+            self._sleep_slice(wait, cancel)
+
+
+class RetryBudget:
+    """Retries allowed per command across every request (DESIGN §7). ``try_spend`` is atomic."""
+
+    def __init__(self, total: int) -> None:
+        self._left = max(0, int(total))
+        self._spent = 0
+        self._lock = threading.Lock()
+
+    def try_spend(self) -> bool:
+        with self._lock:
+            if self._left <= 0:
+                return False
+            self._left -= 1
+            self._spent += 1
+            return True
+
+    @property
+    def spent(self) -> int:
+        with self._lock:
+            return self._spent
+
+
+class RequestBudget:
+    """``--drive-max-requests``: a hard cap on HTTP requests per command (0 = unlimited)."""
+
+    def __init__(self, total: int) -> None:
+        self._total = max(0, int(total))
+        self._used = 0
+        self._lock = threading.Lock()
+
+    def try_take(self) -> bool:
+        with self._lock:
+            if self._total and self._used >= self._total:
+                return False
+            self._used += 1
+            return True
+
+    @property
+    def used(self) -> int:
+        with self._lock:
+            return self._used
+
+    @property
+    def total(self) -> int:
+        return self._total
 
 
 # --------------------------------------------------------------------------------------------

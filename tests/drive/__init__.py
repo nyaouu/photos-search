@@ -52,8 +52,27 @@ def fid(tag: str) -> str:
     return (tag + "_" * 28)[:28] if len(tag) < 28 else tag
 
 
+FAST_PACING: dict[str, Any] = {
+    "api_rate": 100.0,
+    "api_burst": 100,
+    "api_start": 4,
+    "api_max": 8,
+    "thumb_rate": 100.0,
+    "thumb_burst": 100,
+    "thumb_start": 4,
+    "thumb_max": 8,
+    "media_rate": 100.0,
+    "media_burst": 100,
+    "media_start": 4,
+    "media_max": 8,
+    "jitter": 0.0,
+}
+"""Per-class pacing that never makes a test wait (ADR-050); tests of pacing set their own."""
+
+
 def drive_settings(**overrides: Any) -> DriveSettings:
     base: dict[str, Any] = {
+        **FAST_PACING,
         "rate_per_s": 100.0,
         "burst": 100,
         "max_attempts": 3,

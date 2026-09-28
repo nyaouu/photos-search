@@ -207,7 +207,7 @@ def test_shortcut_to_file_is_exported_under_the_shortcut_name(env: Env, tmp_path
     assert (env.outputs / MATCHED / "alias.jpg").read_bytes() == data
     row = rows_by_path(env)[f"drive/{DIR}/alias.jpg"]
     assert (row["status"], row["source_id"]) == ("match", f"drive:{target}")
-    assert media_ids(env).count(target) == 2  # analysis + export, nothing else
+    assert media_ids(env).count(target) == 1  # analysis only: the export reuses it (T4)
 
 
 def test_shortcut_to_folder_is_listed_under_the_shortcut_name(env: Env, tmp_path: Path) -> None:
@@ -302,7 +302,7 @@ def test_file_without_md5_is_exported_and_versioned_by_size_and_time(
     node.content = owner_jpeg(tmp_path, "new.jpg", (330, 250))
     env.fake.requests.clear()
     out = run_ok(env)
-    assert media_ids(env) == [F_TOP, F_TOP]  # re-analysed and re-exported
+    assert media_ids(env) == [F_TOP]  # re-analysed once; the export reuses the spool (T4)
     assert (env.outputs / MATCHED / "IMG_top.jpg").read_bytes() == node.content
     assert "1 replaced" in flat(out)
 
@@ -344,7 +344,7 @@ def test_body_larger_than_reported_size_fails_that_file_only(env: Env) -> None:
     env.fake.media_override[F_TOP] = lambda req: httpx.Response(200, content=data + b"\0" * 4096)
     run_ok(env)
     row = rows_by_path(env)[f"drive/{DIR}/IMG_top.jpg"]
-    assert (row["status"], row["error_reason"]) == ("error", "truncated")
+    assert (row["status"], row["error_reason"]) == ("deferred", "truncated")  # ADR-050
     assert exports(env) == ALL_EXPORTS - {f"matched/drive/{DIR}/IMG_top.jpg"}
     assert temps(env.project.root) == []
 
@@ -355,17 +355,26 @@ def test_body_larger_than_reported_size_fails_that_file_only(env: Env) -> None:
 
 
 def test_download_quota_exceeded_fails_one_file_and_is_retried_next_run(env: Env) -> None:
+    """ADR-042/ADR-050: ``downloadQuotaExceeded`` is a MEDIA hard block. The run stops
+    downloading (deferring the rest, exit 1), and the next run finishes everything."""
     env.fake.fail("media", F_TOP, error_response(403, "error_403_download_quota.json"))
-    out = run_ok(env)
-    assert media_ids(env).count(F_TOP) == 1  # not retried within the run
+    r = invoke(env, "run", "--drive", URL, "--workers", "0")
+    assert r.exit_code == 1, r.output
+    assert media_ids(env) == [F_TOP]  # no request after the block
     row = rows_by_path(env)[f"drive/{DIR}/IMG_top.jpg"]
-    assert (row["status"], row["error_reason"]) == ("error", "download_quota_exceeded")
-    assert exports(env) == ALL_EXPORTS - {f"matched/drive/{DIR}/IMG_top.jpg"}
-    assert "1 failed" in flat(out)
+    assert (row["status"], row["error_reason"]) == ("deferred", "download_quota_exceeded")
+    assert all(
+        row["status"] == "deferred"
+        for p, row in rows_by_path(env).items()
+        if p.startswith("drive/")
+    )
+    assert exports(env) == {"matched/local.jpg"} & exports(env)
     assert F_TOP not in cached_drive_ids(env.project.cache_db)  # a fetch failure is not cached
-    run_ok(env)
+    env.fake.requests.clear()
+    run_ok(env, "--workers", "0")
     assert rows_by_path(env)[f"drive/{DIR}/IMG_top.jpg"]["status"] == "match"
     assert exports(env) == ALL_EXPORTS
+    assert media_ids(env)[0] == F_TOP  # the deferred file is taken first
 
 
 @pytest.mark.parametrize(
@@ -391,11 +400,16 @@ def test_transient_error_then_success(
 ) -> None:
     env.fake.fail(stage, ROOT if stage == "list" else F_TOP, response)
     out = run_ok(env)
-    assert len(env.sleeps) == 1, env.sleeps
+    # ADR-050: the retrying request waits exactly once; on media the other workers of that
+    # host class also wait out the class-wide pause (never longer than the retry wait).
+    assert env.sleeps, env.sleeps
+    retry_wait = max(env.sleeps)
+    if stage == "list":
+        assert len(env.sleeps) == 1, env.sleeps
     if expected_sleep is not None:
-        assert env.sleeps == [expected_sleep]  # Retry-After honoured exactly
+        assert retry_wait == expected_sleep  # Retry-After honoured exactly
     else:
-        assert 1.0 <= env.sleeps[0] <= 2.0  # Google's 2^0 + U(0, 1)
+        assert 1.0 <= retry_wait <= 2.0  # Google's 2^0 + U(0, 1)
     assert exports(env) == ALL_EXPORTS
     assert rows_by_path(env)[f"drive/{DIR}/IMG_top.jpg"]["status"] == "match"
     assert drive_source(env)["complete"] is True
@@ -406,7 +420,8 @@ def test_persistent_timeout_fails_one_file_exit_0(env: Env) -> None:
     env.fake.fail("media", F_OTHER, *[httpx.ReadTimeout("slow")] * 2)
     run_ok(env)
     row = rows_by_path(env)[f"drive/{DIR}/ceremony/other.jpg"]
-    assert (row["status"], row["error_reason"]) == ("error", "timeout")
+    # ADR-050: retryable after its retries -> deferred (taken first by the next run).
+    assert (row["status"], row["error_reason"]) == ("deferred", "timeout")
     assert exports(env) == ALL_EXPORTS
 
 
@@ -474,9 +489,12 @@ def test_key_problem_mid_index_trips_breaker(
     rows = rows_by_path(env)
     drive_rows = {p: row for p, row in rows.items() if p.startswith("drive/")}
     assert drive_rows[f"drive/{DIR}/IMG_top.jpg"]["error_reason"] == reason
-    assert all(row["status"] == "error" for row in drive_rows.values())
+    assert drive_rows[f"drive/{DIR}/IMG_top.jpg"]["status"] == "error"
+    # ADR-050: the files never tried after the breaker opened are deferred, not errors.
+    others = [row for p, row in drive_rows.items() if p != f"drive/{DIR}/IMG_top.jpg"]
+    assert others and all(row["status"] == "deferred" for row in others)
     assert media_ids(env) == [F_TOP]  # zero further requests
-    assert flat(r.output).count("not downloaded") >= 1
+    assert "deferred because of it" in flat(r.output)
 
 
 # --------------------------------------------------------------------------------------------
@@ -491,7 +509,7 @@ def test_truncated_download_every_time_fails_that_file_and_is_not_cached(env: En
     run_ok(env)
     assert media_ids(env).count(F_TOP) == 2  # retried once (max_attempts=2)
     row = rows_by_path(env)[f"drive/{DIR}/IMG_top.jpg"]
-    assert (row["status"], row["error_reason"]) == ("error", "truncated")
+    assert (row["status"], row["error_reason"]) == ("deferred", "truncated")  # ADR-050
     assert F_TOP not in cached_drive_ids(env.project.cache_db)
     assert temps(env.project.root) == []
     del env.fake.media_override[F_TOP]
@@ -518,7 +536,7 @@ def test_md5_mismatch_fails_that_file(env: Env) -> None:
     env.fake.nodes[F_TOP].md5 = "0" * 32
     run_ok(env)
     row = rows_by_path(env)[f"drive/{DIR}/IMG_top.jpg"]
-    assert (row["status"], row["error_reason"]) == ("error", "md5_mismatch")
+    assert (row["status"], row["error_reason"]) == ("deferred", "md5_mismatch")  # ADR-050
     assert not (env.outputs / MATCHED / "IMG_top.jpg").exists()
     assert F_TOP not in cached_drive_ids(env.project.cache_db)
 
@@ -533,6 +551,10 @@ def test_md5_mismatch_during_export_leaves_no_file_or_temp(env: Env) -> None:
         return httpx.Response(200, content=data if calls["n"] == 1 else b"X" + data[1:])
 
     env.fake.media_override[F_TOP] = media
+    # Analyse first with ``scan`` (no export), so the ``run`` export has to download again
+    # (a file analysed in the same run would be exported from the spool, T4).
+    scan = invoke(env, "scan", "--drive", URL, "--workers", "0")
+    assert scan.exit_code == 0, scan.output
     out = run_ok(env, "--workers", "0")
     assert rows_by_path(env)[f"drive/{DIR}/IMG_top.jpg"]["status"] == "match"
     assert not (env.outputs / MATCHED / "IMG_top.jpg").exists()
@@ -566,7 +588,10 @@ def test_ctrl_c_mid_analysis_download_is_consistent_and_resumable(env: Env) -> N
     # Resumed: files indexed before the interrupt are not downloaded again for analysis.
     expected = {F_TOP, F_OWNER, F_REVIEW, F_OTHER} - done
     exported = {F_TOP, F_OWNER, F_REVIEW}
-    assert sorted(analysed) == sorted([*expected, *exported])
+    # Download once (T4): files analysed in this run are exported from the spool; only the
+    # ones analysed before the interrupt are downloaded again, for their export.
+    assert sorted(analysed) == sorted([*expected, *(exported - expected)])
+    assert len(analysed) == len(set(analysed))
     assert exports(env) == ALL_EXPORTS
     assert_db_consistent(env.project.cache_db)
 
