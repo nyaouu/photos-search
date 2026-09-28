@@ -65,6 +65,16 @@ uv sync
    - `best_bbox`: bounding box of the best-scoring face (`x1,y1,x2,y2` in original pixels, or empty if null)
    - `error`: error message if status is `error`
 
+## Google Drive
+
+Search photos directly from public Google Drive folders (or files) without downloading them first. Create a free API key, authenticate, and run:
+
+```bash
+uv run photos-search run --drive "https://drive.google.com/drive/folders/<folder_id>?usp=sharing"
+```
+
+Photos are processed locally, matched against your reference faces, and matched/borderline results are exported. Everything is cached, so re-runs are instant. See the [Google Drive section in USAGE.md](docs/USAGE.md#google-drive) for full setup and commands.
+
 ## Commands
 
 | Command | Purpose |
@@ -77,6 +87,7 @@ uv sync
 | `bench [--limit N]` | Benchmark indexing pipeline; throughput, per-stage timings, peak memory |
 | `doctor` | Report environment, providers, models, fingerprint, cache stats |
 | `cache clear` | Delete all cached faces and refs (all fingerprints); run again to re-index |
+| `drive ls URL` | List a Drive folder without caching or downloading (read-only preview) |
 
 ## Choosing good ref photos
 

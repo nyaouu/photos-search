@@ -53,16 +53,27 @@ class MatchStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ImageRecord:
-    """A file discovered by the scanner. Identity for caching is (path, size, mtime_ns)."""
+    """An image discovered by a source. Identity for caching is
+    (path, size, mtime_ns, version_key) under the model fingerprint (ADR-004, ADR-025).
+
+    Local records are exactly what the scanner has always produced: ``version_key`` is ``""``.
+    Google Drive records (ADR-024) use ``path = Path("drive:<fileId>")`` (never absolute, so it
+    can never match a filesystem prefix), ``mtime_ns = 0``, and a non-empty ``version_key``.
+    """
 
     path: Path
-    """Absolute path (not resolved through symlinks)."""
+    """Local: absolute path (not resolved through symlinks). Drive: ``Path("drive:<fileId>")``."""
     rel_path: str
-    """POSIX path relative to the scanned root (inputs root or refs root)."""
+    """POSIX path relative to the scanned root (inputs root or refs root). Drive: the sanitized
+    report and export key ``drive/<root dir>/<sanitized path>`` (docs/drive/DESIGN.md §10)."""
     size: int
-    """File size in bytes (``os.stat().st_size``, following symlinks)."""
+    """File size in bytes (``os.stat().st_size``, following symlinks). Drive: ``files.size``
+    (0 when Drive reports none)."""
     mtime_ns: int
-    """``os.stat().st_mtime_ns``, following symlinks."""
+    """``os.stat().st_mtime_ns``, following symlinks. Drive: always 0 (see ``version_key``)."""
+    version_key: str = ""
+    """Content version for sources without a stat. ``""`` for local files (freshness stays
+    (size, mtime_ns)); Drive: ``md5:<md5Checksum>`` or ``size:<n>|modified:<modifiedTime>``."""
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -307,6 +318,9 @@ class PipelineStats:
     """Summed busy seconds per stage: decode, detect, align, embed, write."""
     interrupted: bool = False
     """True when a stop was requested (Ctrl+C) before all records were processed."""
+    n_fetch_failed: int = 0
+    """Records whose content fetch raised ``FetchError`` (Drive only; never cached, they stay
+    todo). Always 0 when ``index_records`` is called without ``fetch`` (ADR-026)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,7 +399,8 @@ class IndexProtocol(Protocol):
     ) -> tuple[list[ImageRecord], list[ImageRecord]]:
         """Return ``(fresh, todo)``, each preserving input order.
 
-        Fresh means a row exists for (abs_path, fingerprint) with equal size and mtime_ns.
+        Fresh means a row exists for (abs_path, fingerprint) with equal size, mtime_ns and
+        version_key (``""`` for local rows, so local freshness is unchanged; ADR-025).
         Cached errors count as fresh (they are retried only when the file changes).
         """
         ...

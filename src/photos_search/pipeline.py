@@ -4,6 +4,10 @@
 model (§2.2): a feeder thread owning a decode ``ThreadPoolExecutor(workers)``, one inference
 thread (the only engine caller), and one cache-writer thread (the only SQLite writer), connected
 by bounded queues. No thread blocks without a timeout (ADR-016).
+
+With a ``fetch`` hook (Google Drive, docs/drive/DESIGN.md §4.7, ADR-026) the pool threads fetch
+bytes and decode them with ``decode_bytes`` under a per-call decode semaphore; without one
+(every local run) the code path is exactly the path-based one.
 """
 
 from __future__ import annotations
@@ -17,7 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Final
 
-from photos_search.imageio import decode_image
+from photos_search.imageio import decode_bytes, decode_image
+from photos_search.sources.base import FetchError, FetchFn
 from photos_search.types import (
     DecodedImage,
     DecodeFailure,
@@ -47,6 +52,8 @@ FLUSH_MAX_AGE_S: Final = WRITE_MAX_DELAY_S
 JOIN_TIMEOUT_S: Final = 30.0
 
 STAGES: Final[tuple[str, ...]] = ("decode", "detect", "align", "embed", "write")
+FETCH_STAGES: Final[tuple[str, ...]] = ("fetch", *STAGES)
+"""``stage_s`` keys in fetch mode only (local runs keep ``STAGES``)."""
 
 
 class PipelineError(RuntimeError):
@@ -223,6 +230,60 @@ def _safe_decode(record: ImageRecord, max_side: int) -> DecodeResult:
         return DecodeFailure(record, _err(exc))
 
 
+@dataclass(frozen=True, slots=True)
+class _FetchFailed:
+    """A record whose content could not be fetched (pipeline-internal; never cached)."""
+
+    record: ImageRecord
+    error: FetchError
+
+
+def _acquire_polling(sem: threading.BoundedSemaphore, stop: threading.Event) -> bool:
+    """Acquire ``sem`` in ``POLL_S`` slices; False (not acquired) once ``stop`` is set."""
+    while not stop.is_set():
+        if sem.acquire(timeout=POLL_S):
+            return True
+    return False
+
+
+def _safe_load(
+    record: ImageRecord,
+    max_side: int,
+    fetch: FetchFn,
+    decode_sem: threading.BoundedSemaphore,
+    stop: threading.Event,
+) -> tuple[DecodeResult | _FetchFailed, float, float]:
+    """Fetch then decode one record (DESIGN §4.7). Returns (result, fetch_s, decode_s).
+
+    ``FetchError`` becomes ``_FetchFailed``; any other exception from ``fetch`` propagates (the
+    caller turns it into ``PipelineError``). The blob is closed after decode, which releases its
+    byte-budget reservation, and at most ``decode_limit`` decodes run at once.
+    """
+    t = time.perf_counter()
+    try:
+        blob = fetch(record)
+    except FetchError as exc:
+        return _FetchFailed(record, exc), time.perf_counter() - t, 0.0
+    fetch_s = time.perf_counter() - t
+    with blob:
+        if not _acquire_polling(decode_sem, stop):
+            cancelled = FetchError("cancelled", "cancelled", suppressed=True)
+            return _FetchFailed(record, cancelled), fetch_s, 0.0
+        t = time.perf_counter()
+        try:
+            result: DecodeResult = decode_bytes(record, blob.data, max_side)
+        except Exception as exc:  # decode_bytes should never raise; be defensive
+            result = DecodeFailure(record, _err(exc))
+        finally:
+            decode_sem.release()
+        return result, fetch_s, time.perf_counter() - t
+
+
+def _log_fetch_failure(failed: _FetchFailed) -> None:
+    level = logging.DEBUG if failed.error.suppressed else logging.WARNING
+    logger.log(level, "%s: %s", failed.record.rel_path, failed.error.message)
+
+
 def index_records(
     records: Sequence[ImageRecord],
     engine: EngineProtocol,
@@ -233,6 +294,8 @@ def index_records(
     batch_size: int,
     progress: Callable[[int], None] | None = None,
     stop_event: threading.Event | None = None,
+    fetch: FetchFn | None = None,
+    decode_limit: int | None = None,
 ) -> PipelineStats:
     """Index the records that are not fresh in the cache.
 
@@ -243,8 +306,19 @@ def index_records(
        ``PipelineStats(interrupted=True)``.
     4. Re-raises unexpected failures (for example from ``put_many``) as ``PipelineError``.
     Installs no signal handlers. Does not prune (the caller calls ``prune_missing`` first).
-    Tests may monkeypatch ``photos_search.pipeline.decode_image``.
+    Tests may monkeypatch ``photos_search.pipeline.decode_image`` / ``decode_bytes``.
+
+    ``fetch`` (docs/drive/DESIGN.md §4.7): when set, each todo record is fetched as bytes and
+    decoded with ``decode_bytes``; at most ``decode_limit`` (default ``workers``, ignored when
+    ``fetch`` is None) decodes run at once. ``FetchError`` is logged (DEBUG when suppressed),
+    counted in ``n_fetch_failed`` and never cached, so the record is retried next run.
     """
+    if fetch is not None:
+        limit = workers if decode_limit is None else decode_limit
+        if workers > 0 and limit < 1:
+            raise ValueError(f"decode_limit must be >= 1, got {limit}")
+    else:
+        limit = 0
     t_start = time.perf_counter()
     fresh, todo = index.split_fresh(records)
     if progress is not None and fresh:
@@ -254,7 +328,7 @@ def index_records(
     if workers > 0 and todo:
         run = _ThreadedRun(
             todo, engine, index, max_side=max_side, workers=workers, batch_size=batch_size,
-            progress=progress, stop=stop,
+            progress=progress, stop=stop, fetch=fetch, decode_limit=limit,
         )  # fmt: skip
         run.run()
         return PipelineStats(
@@ -266,12 +340,15 @@ def index_records(
             elapsed_s=time.perf_counter() - t_start,
             stage_s=run.stage,
             interrupted=stop.is_set(),
+            n_fetch_failed=run.n_fetch_failed,
         )
-    stage: dict[str, float] = dict.fromkeys(STAGES, 0.0)
+    stage: dict[str, float] = dict.fromkeys(STAGES if fetch is None else FETCH_STAGES, 0.0)
     batcher = EmbedBatcher(engine)
     pending_out: list[ImageFaces] = []
     counts = {"processed": 0, "errors": 0, "faces": 0}
     failure: BaseException | None = None
+    n_fetch_failed = 0
+    decode_sem = threading.BoundedSemaphore(1)  # sequential fetch mode: one decode at a time
 
     def commit(items: list[ImageFaces]) -> None:
         t = time.perf_counter()
@@ -291,9 +368,23 @@ def index_records(
         for record in todo:
             if stop.is_set():
                 break
-            t = time.perf_counter()
-            result = _safe_decode(record, max_side)
-            stage["decode"] += time.perf_counter() - t
+            if fetch is None:
+                t = time.perf_counter()
+                result = _safe_decode(record, max_side)
+                stage["decode"] += time.perf_counter() - t
+            else:
+                loaded, fetch_s, decode_s = _safe_load(record, max_side, fetch, decode_sem, stop)
+                stage["fetch"] += fetch_s
+                stage["decode"] += decode_s
+                if isinstance(loaded, _FetchFailed):
+                    if stop.is_set():
+                        break  # stopping: discarded, the record stays todo
+                    _log_fetch_failure(loaded)
+                    n_fetch_failed += 1
+                    if progress is not None:
+                        progress(1)
+                    continue
+                result = loaded
             _process_decoded(engine, batcher, result, stage)
             del result
             if batcher.n_crops >= batch_size or batcher.n_images >= FLUSH_MAX_IMAGES:
@@ -334,6 +425,7 @@ def index_records(
         elapsed_s=time.perf_counter() - t_start,
         stage_s=stage,
         interrupted=stop.is_set(),
+        n_fetch_failed=n_fetch_failed,
     )
 
 
@@ -364,6 +456,9 @@ class _ThreadedRun:
     Threads: feeder (owns the decode pool) -> ``decoded_q`` -> inference -> ``write_q`` -> writer.
     ``inflight`` bounds decoded-but-not-consumed images to ``2 * workers``. End of stream is
     signalled with Events set in ``finally`` blocks; every blocking call polls ``stop``.
+    Fetch mode: ``inflight = workers + 2 * decode_limit`` (downloads in flight plus decoded
+    images waiting) and ``decoded_q`` holds ``2 * decode_limit``; ``_FetchFailed`` items travel
+    through ``decoded_q`` and are counted by the inference thread, never written.
     A ``KeyboardInterrupt`` raised inside a worker thread (e.g. by an engine) is treated like
     Ctrl+C in sequential mode: it sets ``stop`` and is not an error.
     """
@@ -379,6 +474,8 @@ class _ThreadedRun:
         batch_size: int,
         progress: Callable[[int], None] | None,
         stop: threading.Event,
+        fetch: FetchFn | None = None,
+        decode_limit: int = 0,
     ) -> None:
         self.todo = todo
         self.engine = engine
@@ -388,15 +485,23 @@ class _ThreadedRun:
         self.batch_size = batch_size
         self.progress = progress
         self.stop = stop
-        self.inflight = threading.Semaphore(2 * workers)
-        self.decoded_q: queue.Queue[DecodeResult] = queue.Queue(maxsize=2 * workers)
+        self.fetch = fetch
+        self.decoded_q: queue.Queue[DecodeResult | _FetchFailed]
+        if fetch is None:
+            self.inflight = threading.Semaphore(2 * workers)
+            self.decoded_q = queue.Queue(maxsize=2 * workers)
+        else:
+            self.inflight = threading.Semaphore(workers + 2 * decode_limit)
+            self.decoded_q = queue.Queue(maxsize=2 * decode_limit)
+            self.decode_sem = threading.BoundedSemaphore(decode_limit)
         self.write_q: queue.Queue[ImageFaces] = queue.Queue(maxsize=4 * batch_size)
         self.decode_done = threading.Event()
         self.infer_done = threading.Event()
         self.errors: list[BaseException] = []
         self.lock = threading.Lock()
-        self.stage: dict[str, float] = dict.fromkeys(STAGES, 0.0)
+        self.stage: dict[str, float] = dict.fromkeys(STAGES if fetch is None else FETCH_STAGES, 0.0)
         self.counts = {"processed": 0, "errors": 0, "faces": 0}
+        self.n_fetch_failed = 0
         self._flushed = 0  # images completed by the inference thread (progress source)
         self._reported = 0
 
@@ -425,6 +530,9 @@ class _ThreadedRun:
         try:
             if self.stop.is_set():
                 return
+            if self.fetch is not None:
+                handed = self._fetch_job(record, self.fetch)
+                return
             t = time.perf_counter()
             result = _safe_decode(record, self.max_side)
             dt = time.perf_counter() - t
@@ -436,6 +544,23 @@ class _ThreadedRun:
         finally:
             if not handed:
                 self.inflight.release()
+
+    def _fetch_job(self, record: ImageRecord, fetch: FetchFn) -> bool:
+        """Fetch + decode one record (pool thread). Non-FetchError exceptions propagate."""
+        loaded, fetch_s, decode_s = _safe_load(
+            record, self.max_side, fetch, self.decode_sem, self.stop
+        )
+        with self.lock:
+            self.stage["fetch"] += fetch_s
+            self.stage["decode"] += decode_s
+        return self._put(self.decoded_q, loaded)
+
+    def _on_fetch_failed(self, failed: _FetchFailed) -> None:
+        """Inference thread: log, count and advance progress; never batched or written."""
+        _log_fetch_failure(failed)
+        with self.lock:
+            self.n_fetch_failed += 1
+            self._flushed += 1  # progress: this record is done for this run
 
     def _feeder(self) -> None:
         pool = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="decode")
@@ -484,6 +609,14 @@ class _ThreadedRun:
                         break
                     continue
                 self.inflight.release()
+                if isinstance(item, _FetchFailed):
+                    self._on_fetch_failed(item)
+                    del item
+                    if batcher.n_images and time.perf_counter() - first_pending_t >= (
+                        FLUSH_MAX_AGE_S
+                    ):
+                        self._emit(batcher)
+                    continue
                 if batcher.n_images == 0:
                     first_pending_t = time.perf_counter()
                 _process_decoded(self.engine, batcher, item, stage)

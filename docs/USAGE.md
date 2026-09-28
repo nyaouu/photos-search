@@ -416,6 +416,320 @@ uv run photos-search cache clear --yes
 
 ---
 
+## Google Drive
+
+Search a public Google Drive folder or file without downloading it first. Matched photos are exported, everything is cached locally, and re-runs are instant.
+
+### Create a free API key
+
+1. Go to [Google Cloud Console](https://console.cloud.google.com/)
+2. Create or select a project
+3. Go to **APIs & Services** → **Library**
+4. Search for and enable **Google Drive API**
+5. Go to **APIs & Services** → **Credentials**
+6. Click **Create Credentials** → **API Key**
+7. (Optional but recommended) Click the new key and restrict it:
+   - **API restrictions:** Select "Google Drive API" only
+   - **Application restrictions:** Select "None" or add your IP/hostname
+8. Copy the API key
+
+**No billing or credit card required.** The Google Drive API is free for normal use and has a generous quota (10 requests per second per key).
+
+### Where to put the API key
+
+Set the environment variable `PHOTOS_SEARCH_DRIVE_API_KEY`:
+
+```bash
+export PHOTOS_SEARCH_DRIVE_API_KEY="AIza..."
+uv run photos-search run --drive "https://drive.google.com/drive/folders/<id>?usp=sharing"
+```
+
+Or create a `.env` file in the directory you run the command from:
+
+```bash
+# .env (git-ignored, never commit this)
+PHOTOS_SEARCH_DRIVE_API_KEY=AIza...
+```
+
+The environment variable takes precedence over `.env`. Never commit the API key or the `.env` file. Use `uv run photos-search doctor` to check if a key is configured (it shows only whether a key exists, never the value).
+
+### Supported link formats
+
+| Link | Supported |
+|------|-----------|
+| `https://drive.google.com/drive/folders/<id>` | Yes (folder) |
+| `https://drive.google.com/drive/folders/<id>?usp=sharing` | Yes (folder, `usp` ignored) |
+| `https://drive.google.com/drive/folders/<id>?resourcekey=0-abc` | Yes (folder + resource key for old shared links) |
+| `https://drive.google.com/drive/u/<n>/folders/<id>` | Yes (folder) |
+| `https://drive.google.com/file/d/<id>/view` | Yes (single file) |
+| `https://drive.google.com/file/d/<id>/view?usp=sharing` | Yes (single file) |
+| `https://drive.google.com/open?id=<id>` | Yes (folder or file; resolved automatically) |
+| `https://drive.google.com/uc?id=<id>&export=download` | Yes (single file) |
+| `<id>` (bare id, 10+ alphanumeric characters) | Yes (resolved automatically) |
+| `https://photos.google.com/...` | **No** (use the Google Drive share link instead) |
+| `https://docs.google.com/...` (Docs/Sheets/Slides) | **No** (not images) |
+
+**Resource keys:** Links shared before 2021 include a `resourcekey` parameter. They work with or without it; include it for better reliability on old links.
+
+### Commands
+
+#### `photos-search run --drive URL`
+
+Full workflow: enroll refs, scan the Drive folder and local `inputs/`, match, and export results. Repeatable (use multiple `--drive` arguments for multiple folders).
+
+```bash
+uv run photos-search run --drive "https://drive.google.com/drive/folders/1XyZ..."
+uv run photos-search run --drive URL1 --drive URL2 --inputs ~/Pictures
+uv run photos-search run --drive URL --threshold 0.50
+```
+
+Behavior:
+- If `--inputs` is not explicitly set and `inputs/` does not exist: Drive-only run (local scan is skipped with an info message)
+- If `--inputs` is explicitly set but missing: fatal error (same as local behavior)
+- Results are exported to `outputs/matched/drive/<folder>__<id>/<path>` and `outputs/_review/drive/...`
+- Local and Drive exports are separate namespaces and never interfere
+- Cache is incremental: unchanged Drive files are never re-downloaded
+
+#### `photos-search scan --drive URL`
+
+Index a Drive folder only (no matching, no export). Use this to pre-cache before running `match`.
+
+```bash
+uv run photos-search scan --drive URL
+```
+
+#### `photos-search match --drive URL`
+
+Re-match Drive results from cache only. No network calls to Google Drive for downloads, only for list-since-last-run checks if needed. If a key is configured, matched/review results are exported; if no key is available, results are report-only.
+
+```bash
+uv run photos-search match --drive URL --threshold 0.50
+```
+
+#### `photos-search drive ls URL`
+
+List a Drive folder or file without caching or downloading. Shows folder structure, image count, skipped items, and completeness.
+
+```bash
+uv run photos-search drive ls "https://drive.google.com/drive/folders/1XyZ..."
+uv run photos-search drive ls URL --json
+```
+
+Output: folder name, kind (folder or file), total images, total size, skipped items by reason, listing errors, and whether the listing was complete. Use `--json` for JSON output. Exit code 0 if complete, 2 if incomplete, 1 on error.
+
+#### Drive-specific flags
+
+| Flag | Type | Default | Note |
+|------|------|---------|------|
+| `--drive URL` | string | none | Public Google Drive link (repeatable) |
+| `--drive-concurrency N` | int (1–32) | 8 | Parallel downloads (higher = faster, uses more bandwidth) |
+| `--drive-max-files N` | int (≥ 0) | 0 | Stop after N images per folder (0 = unlimited) |
+| `--drive-max-depth N` | int (0–1000) | 100 | Folder nesting levels to explore (0 = root only) |
+| `--drive-timeout SECONDS` | float (0.5–20) | 20 | Google Drive request timeout |
+
+All flags work with `run`, `scan`, `match`, and `drive ls`. They can be set in `.toml` under `[drive]` (see below).
+
+### Config file (`photos-search.toml`)
+
+```toml
+[drive]
+concurrency = 8
+max_files = 0
+max_depth = 100
+timeout_s = 20.0
+```
+
+CLI flags override the `[drive]` table, which overrides defaults. The API key is **never** stored in `photos-search.toml`; use an environment variable or `.env` file only.
+
+### Output layout
+
+Drive results go to `outputs/matched/drive/<folder>__<short_id>/...` and `outputs/_review/drive/...`, where `<folder>__<short_id>` is the folder name plus the first 8 characters of its id (to prevent collisions when searching multiple Drive folders).
+
+Example:
+```
+outputs/
+  matched/
+    drive/
+      Wedding__1XyZabcd/
+        Day1/
+          photo.jpg
+        Day2/
+          photo.jpg
+  _review/
+    drive/
+      Wedding__1XyZabcd/
+        ...
+  .drive/
+    1XyZabcd....json  (per-root manifest, for incremental updates)
+  report.csv
+  report.json
+```
+
+Folder structure from Drive is preserved under the root dir. File names with `/`, spaces, emoji, Thai, and other Unicode are supported. Duplicate names in the same folder are disambiguated with a short id suffix (e.g., `photo__1ABC.jpg` and `photo__2XYZ.jpg`).
+
+**Hardlink and symlink modes:** `--export-mode hardlink` and `--export-mode symlink` fall back to copy for Drive files (stored as "copy-fallback" in the manifest) because hardlinks and symlinks cannot cross the local-to-Google boundary.
+
+### Re-runs and cleanup
+
+**Incremental:** When you run `photos-search run --drive URL` again:
+- Unchanged files (same Drive id, same modification time or md5) are never re-downloaded
+- Changed files are re-downloaded and re-analyzed
+- New files are downloaded and analyzed
+- Deleted or inaccessible files are kept in exports (not deleted) but marked in the report
+
+**Cleanup:** Exports are only deleted when:
+1. A complete listing was fetched in this run (not from the cache)
+2. The file no longer matches the current thresholds
+3. The file is still accessible on Drive
+
+If a listing is incomplete (due to network error, timeout, or hitting the `--drive-max-files` limit), cleanup is skipped for that Drive folder (to avoid accidental deletion). Use `uv run photos-search cache clear` to reset when done.
+
+### Report columns
+
+When Drive sources are included, the report has four additional columns:
+
+| Column | Value | Note |
+|--------|-------|------|
+| `source_kind` | `local` or `drive` | Where the photo came from |
+| `source_id` | `/path` or `drive:<id>` | Local path or Drive file id |
+| `web_link` | URL or empty | Google Drive link to view/download the file |
+| `error_reason` | reason or empty | `decode_failed`, `not_indexed`, `download_disabled`, `download_quota_exceeded`, etc. |
+
+Local-only reports are unchanged (these columns don't appear).
+
+### Limits
+
+- **Public links only.** The API key can only access photos shared as "Anyone with the link" or files in public folders.
+- **Owner-disabled downloads.** Some files have downloads disabled by the owner; they are skipped with error `download_disabled`.
+- **Quotas.** Google Drive API has quotas: 10 requests per second per key, 1 TB per day per project. Normal use (a few thousand photos) uses less than 1% of the daily quota. Rate-limiting is automatic with exponential backoff; if you hit a limit, wait a few hours.
+- **Google-native files.** Google Docs, Sheets, Slides, and other Google-native files are skipped (they cannot be downloaded as images).
+- **File size cap.** Individual files larger than 200 MB are skipped by default (configurable in code, not via CLI). The in-flight byte budget is 512 MB (all downloads in progress combined).
+
+### Privacy
+
+- **Local processing only:** Images are never sent to Google; they are downloaded locally to `~/.cache/photos-search/` and processed on your machine.
+- **Face embeddings:** Embeddings of faces in Drive photos, and other people's file names and Drive links, are stored in the local `.cache/` database. They are not sent to Google or any external service.
+- **Report links:** The `web_link` column in `report.csv` and `report.json` includes Google Drive links and may include resource keys. Treat reports as private documents.
+- **Cache cleanup:** When you are done, run `uv run photos-search cache clear` to delete all cached embeddings and Drive metadata. This is optional but recommended for shared machines or sensitive folders.
+
+### Troubleshooting
+
+#### No Google Drive API key configured
+
+**Error:** `no Google Drive API key configured; set PHOTOS_SEARCH_DRIVE_API_KEY in the environment or in a .env file`
+
+**Cause:** The environment variable and `.env` file are both missing or empty.
+
+**Fix:** Set `PHOTOS_SEARCH_DRIVE_API_KEY` in your shell or create a `.env` file (see "Where to put the API key" above).
+
+#### The Google Drive API key is not valid
+
+**Error:** `the Google Drive API key is not valid; check for typos or create a new key`
+
+**Cause:** The key is malformed or has been deleted/revoked.
+
+**Fix:** Check for typos, or create a new API key in the Google Cloud Console (see "Create a free API key" above).
+
+#### The Google Drive API is not enabled
+
+**Error:** `the Google Drive API is not enabled for the key's Cloud project; enable 'Google Drive API' in the Google Cloud console and retry in a few minutes`
+
+**Cause:** The API is disabled in the Google Cloud project.
+
+**Fix:** Go to Google Cloud Console → APIs & Services → Library → search for "Google Drive API" → click "Enable". Wait a few minutes for the change to propagate.
+
+#### The API key is restricted
+
+**Error:** `the API key is restricted and does not allow the Google Drive API (or this machine); edit the key's API restrictions to include the Google Drive API`
+
+**Cause:** The key has API restrictions or application restrictions that exclude Google Drive or your IP.
+
+**Fix:** Go to Google Cloud Console → APIs & Services → Credentials → click the key → under "API restrictions" select "Google Drive API only" (or "Unrestricted").
+
+#### Not found or access denied
+
+**Error:** `not found: check that the link is correct and shared as 'Anyone with the link'`
+
+**Error:** `access denied: the item is not shared as 'Anyone with the link'`
+
+**Cause:** The link is wrong, the file/folder has been deleted, or it is not shared publicly.
+
+**Fix:** Double-check the link, ensure it is shared as "Anyone with the link" (not "Private" or "Specific people"), and try again.
+
+#### The owner has disabled downloads
+
+**Error:** `the owner has disabled downloads for this file`
+
+**Cause:** The file owner has restricted downloading.
+
+**Fix:** You cannot download this file with the API. Contact the owner if you need access.
+
+#### Daily API quota is used up
+
+**Error:** `the daily Google API quota for this key's project is used up; try again tomorrow`
+
+**Cause:** You have made too many API requests today (the daily quota is about 1 TB per project, but check your actual quota in Google Cloud Console).
+
+**Fix:** Wait until tomorrow for the quota to reset. Alternatively, create a new API key in a different project.
+
+#### Google's download quota is exceeded for a file
+
+**Error:** `Google's download quota for this file is exceeded; try again in a few hours`
+
+**Cause:** Too many users have downloaded this file recently.
+
+**Fix:** Try again in a few hours. If it persists, ask the file owner to check Drive's quotas.
+
+#### Google Drive kept rate-limiting requests
+
+**Error:** `Google Drive kept rate-limiting requests after several retries; try again later or lower --drive-concurrency`
+
+**Cause:** Your IP or key is hitting the API rate limit.
+
+**Fix:** Wait a few minutes and try again. Alternatively, lower `--drive-concurrency` (default 8) to reduce request rate, or wait during off-peak hours.
+
+#### Google Drive returned server errors
+
+**Error:** `Google Drive returned server errors after several retries`
+
+**Cause:** Google Drive is having temporary issues.
+
+**Fix:** Wait a few minutes and try again.
+
+#### Cannot reach Google Drive (offline or DNS failure)
+
+**Error:** `cannot reach Google Drive (offline or DNS/connection failure)`
+
+**Cause:** No internet connection or DNS is not resolving.
+
+**Fix:** Check your internet connection and DNS settings.
+
+#### Google Drive did not respond in time
+
+**Error:** `Google Drive did not respond in time (raise --drive-timeout)`
+
+**Cause:** The network is slow or Google Drive is slow.
+
+**Fix:** Try again later, or lower `--drive-concurrency` so each download gets more bandwidth. `--drive-timeout` is the per-request timeout; it defaults to its maximum (20 seconds), so it cannot be raised further.
+
+#### Outputs folder is locked
+
+**Error:** `another photos-search process is exporting Google Drive files into <outputs>; wait for it to finish (lock: <outputs>/.drive/.lock)`
+
+**Cause:** Two runs are exporting Drive files into the same outputs folder at the same time. Only one may write there at once, so neither deletes the other's in-progress downloads.
+
+**Fix:** Wait for the other run to finish. The lock is released automatically when that process exits, even after a crash, so there is no stale lock file to delete.
+
+#### Cache is busy
+
+**Error:** `cache is busy/locked; is another photos-search running? (...)`
+
+**Cause:** Another `photos-search` process is writing to the same cache.
+
+**Fix:** Wait for the other process to finish, or close it.
+
+---
+
 ## Config file format (`photos-search.toml`)
 
 Create this file in the current working directory to set default settings. All fields are optional.
@@ -449,6 +763,13 @@ prune_exports = false
 
 # Logging
 verbose = false
+
+# Google Drive (optional)
+[drive]
+concurrency = 8
+max_files = 0
+max_depth = 100
+timeout_s = 20.0
 ```
 
 **Rules:**
@@ -456,6 +777,7 @@ verbose = false
 - All types are validated (path strings, numbers, booleans)
 - CLI flags override TOML settings
 - TOML settings override built-in defaults
+- The API key is never stored in TOML; use an environment variable or `.env` file
 
 ---
 

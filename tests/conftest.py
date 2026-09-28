@@ -402,18 +402,27 @@ def assert_db_consistent(db_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------------------------
-# Opt-in personal tests
+# Opt-in tests (personal data, live Google Drive)
 # --------------------------------------------------------------------------------------------
 
 
+OPT_IN_MARKERS: dict[str, str] = {
+    "personal": "personal data test; opt in with -m personal",
+    "drive_live": "live Google Drive test; opt in with -m drive_live",
+}
+"""Markers whose tests are skipped unless ``-m`` explicitly mentions the marker name."""
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Skip ``@pytest.mark.personal`` tests unless ``-m`` explicitly mentions "personal"."""
-    if "personal" in (config.getoption("markexpr", default="") or ""):
-        return
-    skip = pytest.mark.skip(reason="personal data test; opt in with -m personal")
-    for item in items:
-        if "personal" in item.keywords:
-            item.add_marker(skip)
+    """Skip opt-in tests (``personal``, ``drive_live``) unless ``-m`` mentions their marker."""
+    markexpr = config.getoption("markexpr", default="") or ""
+    for marker, reason in OPT_IN_MARKERS.items():
+        if marker in markexpr:
+            continue
+        skip = pytest.mark.skip(reason=reason)
+        for item in items:
+            if marker in item.keywords:
+                item.add_marker(skip)
 
 
 # --------------------------------------------------------------------------------------------

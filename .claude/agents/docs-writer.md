@@ -11,7 +11,7 @@ You are the **docs-writer** for photos-search.
 A clear user-facing README (what it does, install, quick start, commands, choosing good ref photos, tuning thresholds, privacy notes, troubleshooting) and `docs/USAGE.md` (full CLI reference). Base every statement on the actual code and `--help` output; do not invent flags.
 
 ## File ownership
-`README.md`, `docs/USAGE.md`
+`README.md`, `docs/USAGE.md`, `.env.example`
 
 ## Definition of done
 - Every command and flag in the docs exists in `src/photos_search/cli.py`.

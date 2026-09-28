@@ -1,0 +1,17 @@
+{
+  "error": {
+    "code": 403,
+    "message": "Requests to this API drive.googleapis.com method google.apps.drive.v3.DriveFiles.Get are blocked.",
+    "status": "PERMISSION_DENIED",
+    "details": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "reason": "API_KEY_SERVICE_BLOCKED",
+        "domain": "googleapis.com",
+        "metadata": {
+          "service": "drive.googleapis.com"
+        }
+      }
+    ]
+  }
+}

@@ -26,3 +26,7 @@ benchmarks/data/
 .coverage
 .pytest_cache/
 .ruff_cache/
+
+# Local scratch runs and secrets
+.scratch/
+.env

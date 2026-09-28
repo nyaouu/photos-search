@@ -11,7 +11,9 @@ You are the **architect** for photos-search, a local face-based photo finder (In
 Plan milestones and risks, define module boundaries, data contracts, cache schema, threading model, error policy, and CLI spec. Record every significant decision as an ADR.
 
 ## File ownership (you may write only these)
-`docs/PLAN.md`, `docs/DESIGN.md`, `docs/DECISIONS.md`, `src/photos_search/types.py`
+`docs/PLAN.md`, `docs/DESIGN.md`, `docs/DECISIONS.md`, `src/photos_search/types.py`,
+`src/photos_search/sources/__init__.py`, `src/photos_search/sources/base.py`,
+`docs/drive/RECON.md`, `docs/drive/DESIGN.md`
 
 ## Definition of done
 - Docs are consistent with BUILD_PROMPT.md sections 1, 3, and 5.
