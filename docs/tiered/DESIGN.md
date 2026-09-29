@@ -204,6 +204,7 @@ band(px)]`. Scores are the 4-decimal rounded values, and the edges are inclusive
 | 4 | any face with original size within `±escalate_near_min_face` of `min_face_px` and unmasked score ≥ `review − band(px)` | `near_min_face` | 1 |
 | 5 | Tier 1 `error` (thumbnail decode failed) or thumbnail too small (§5.2) | `thumb_error` / `thumb_too_small` | 2 |
 | 6 | thumbnail aspect disagrees with the metadata width/height after `rotation` (non-square only) | `orientation_mismatch` | 2 |
+| 6b | a decision face's up-vector (eyes → mouth) more than `escalate_face_roll_deg` (45°) off vertical: the thumbnail is probably not upright | `rotated_face` | 1 |
 | 7 | modified within `recent_modified_s` (the thumbnail may be stale) | `recently_modified` | 2 |
 | 8 | `no_face` (decision faces), `escalate_no_face` on, and no shadow face | `no_face` | 2 |
 | 9 | some face with `px < escalate_small_face_px` and own score ≥ `small_face_score_floor`, and no decision face ≥ `threshold + band` | `small_face` | 2 |
@@ -212,7 +213,7 @@ Rule 1 means a Tier 1 `match` is always confirmed from the original. That downlo
 the export anyway, and the final status then comes from full resolution. Rules 2–4 are the
 "could hide a match" rules. Rules 5–9 are fallbacks.
 
-Every default of rules 2–9 comes from the Phase 5/6 parity sweeps (ADR-047). The zero
+Every default of rules 2–9 comes from the Phase 5/6 parity sweeps (ADR-047; results in `docs/tiered/PARITY.md`: 1200 px, shadow 0.4, band 0.06/0.10, small face 48 px/0.15, no-face off). The zero
 lost-match target comes first, then the lowest **excess escalation** (escalated images that full
 resolution calls `no_match`/`no_face`). The `alt=media` share is also reported, but its floor is
 the owner's share of the folder. Observation 1 predicts that rule 8 almost never changes a

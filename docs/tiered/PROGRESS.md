@@ -120,3 +120,25 @@ Branch `feat/drive-tiered`, created from `feat/drive-source` at `6836c34`. Spec:
 - **Gates:** ruff ✔, pyright 0 ✔, **1613 passed / 3 skipped**, coverage **94%**. New modules:
   http_client 100, tiers 100, ledger 97, drive_client 97, drive 96, spool 94, tiered 94. The
   local run is byte-identical to the baseline.
+
+## Phase 5: Parity and verification (done)
+
+- The quality-evaluator built the harness (`scripts/eval_parity*.py`) but stalled three times. The
+  orchestrator finished and ran it (two report crashes and invalid e2e pacing values fixed).
+- **Finding → new rule `rotated_face`:** an unrotated 180° thumbnail hid a match (0.97 at full
+  resolution vs 0.005 on the thumbnail). A face up-vector more than 45° off vertical now escalates.
+  Its angle on upright renderings is at most 33°.
+- The sweep covered 14,688 configurations × 5 sizes. **Zero lost matches and reviews** on every
+  upright rendering. The ADR-047 amendment defaults are 1200 px, shadow 0.4, band 0.06/0.10,
+  small face 48 px/0.15, near 0.2, no-face off, roll 45°.
+- **End to end** (real engine, fake Drive, `full` vs `auto`), `synth`:
+  - 0 lost matches or reviews, 0 other differences
+  - `alt=media` 34/300 (11.3%, all matches or band cases)
+  - 97 MB vs 1247 MB
+  - 0 export downloads
+- `parity` (43% owner): 0 lost; `alt=media` 115/240 against a floor of 103 for the exports. Unrotated
+  thumbnails: 4 of 100 matches lost (undetected sideways faces) → Phase 7 checks; the fallbacks
+  are in PARITY.md.
+- Details in `docs/tiered/PARITY.md`.
+- **Gates:** ruff ✔, pyright 0 ✔, **1622 passed / 3 skipped**, coverage 94%, local run
+  byte-identical. The tier-mechanics tests pin the earlier rule values (`LEGACY_RULES`).

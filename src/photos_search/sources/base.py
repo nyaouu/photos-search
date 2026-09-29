@@ -979,6 +979,7 @@ DRIVE_SETTING_RANGES: Final[Mapping[str, tuple[float, float]]] = {
     "escalate_near_min_face": (0.0, 1.0),
     "shadow_det_thresh": (0.0, 1.0),
     "recent_modified_s": (0.0, 86400.0),
+    "escalate_face_roll_deg": (0.0, 180.0),
     "list_batch_folders": (1, 30),
     "api_rate": (0.1, 100.0),
     "api_burst": (1, 100),
@@ -1036,7 +1037,7 @@ class DriveSettings:
     # -- tiers (docs/tiered/DESIGN.md §5, ADR-039, ADR-047) ------------------------------------
     tier: str = "auto"
     """``auto`` | ``thumbnail-only`` | ``full`` (``DriveTier``)."""
-    thumb_size: int = 1600
+    thumb_size: int = 1200
     """Requested thumbnail long side (``=s<N>``)."""
     thumb_orientation: str = "upright"
     """``ThumbOrientation`` value (ADR-044)."""
@@ -1044,21 +1045,24 @@ class DriveSettings:
     thumb_refresh_after_s: float = 1800.0
     """T8: refresh an expired ``thumbnailLink`` with ``files.get`` only when the listing is
     older than this."""
-    escalate_band: float = 0.05
+    escalate_band: float = 0.06
     """Score band around the thresholds, ``[review - band(px), match + band(px)]``, for faces of
     at least 112 px at thumbnail scale; smaller faces widen linearly to ``escalate_band_tiny``."""
     escalate_band_tiny: float = 0.10
-    escalate_no_face: bool = True
-    escalate_small_face_px: int = 0
+    escalate_no_face: bool = False
+    escalate_small_face_px: int = 48
     """Escalate when a face's min side at thumbnail scale is below this (0 = off) and its own
     score is at least ``small_face_score_floor``, without a confident match."""
-    small_face_score_floor: float = 0.20
+    small_face_score_floor: float = 0.15
     escalate_near_min_face: float = 0.2
     """Escalate a face whose original-pixel size is within this fraction of ``min_face_px`` and
     whose unmasked score reaches the band (0 = off)."""
-    shadow_det_thresh: float = 0.3
+    shadow_det_thresh: float = 0.4
     """Tier 1 also detects faces down to this detector score ("shadow" faces, never used for the
     decision); a shadow face that reaches the band escalates (0 = off)."""
+    escalate_face_roll_deg: float = 45.0
+    """Escalate when a detected face's in-plane roll exceeds this (the thumbnail is probably not
+    upright, whatever the metadata says; 0 = off)."""
     escalate_orientation_mismatch: bool = True
     """Escalate when the thumbnail's aspect disagrees with the metadata width/height."""
     recent_modified_s: float = 600.0

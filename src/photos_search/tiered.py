@@ -232,7 +232,10 @@ def pending_escalations(
     thumb_items = [it for it in items if tiers.get(it.source_id) is AnalysisTier.THUMBNAIL]
     if not thumb_items:
         return {}
-    fm = index.load_face_matrix([variants[it.source_id] for it in thumb_items])
+    records = [variants[it.source_id] for it in thumb_items]
+    fm = index.load_face_matrix(records)
+    load_rolls = getattr(index, "load_face_rolls", None)
+    rolls = load_rolls(records) if load_rolls is not None else None
     return escalations(
         thumb_items,
         fm,
@@ -243,6 +246,7 @@ def pending_escalations(
         min_face_px=min_face_px,
         det_thresh=det_thresh,
         max_side=max_side,
+        rolls=rolls,
     )
 
 

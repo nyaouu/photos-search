@@ -124,6 +124,17 @@ FAST_PACING: dict[str, Any] = {
 """Per-class pacing that never makes a test wait (ADR-050); tests of pacing set their own."""
 
 
+LEGACY_RULES: dict[str, Any] = {
+    "escalate_band": 0.05,
+    "escalate_no_face": True,
+    "escalate_small_face_px": 0,
+    "small_face_score_floor": 0.20,
+    "shadow_det_thresh": 0.3,
+}
+"""Escalation-rule values the tiered mechanics tests were written for (the defaults are tuned
+from the parity sweeps, ADR-047); tests of the defaults themselves do not use this."""
+
+
 def drive_settings(**overrides: Any) -> DriveSettings:
     base: dict[str, Any] = {
         **FAST_PACING,

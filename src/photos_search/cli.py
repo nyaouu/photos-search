@@ -257,7 +257,7 @@ DriveThumbSizeOpt = Annotated[
         "--drive-thumb-size",
         min=320,
         max=4096,
-        help="Thumbnail long side in pixels for tier 1 (default 1600).",
+        help="Thumbnail long side in pixels for tier 1 (default 1200).",
         rich_help_panel=DRIVE_PANEL,
     ),
 ]
@@ -267,7 +267,7 @@ DriveEscalateBandOpt = Annotated[
         "--drive-escalate-band",
         min=0.0,
         max=0.5,
-        help="Score band around the thresholds that is checked on the original (default 0.05).",
+        help="Score band around the thresholds that is checked on the original (default 0.06).",
         rich_help_panel=DRIVE_PANEL,
     ),
 ]

@@ -30,7 +30,7 @@ from conftest import (
     near,
     unit_vector,
 )
-from drive import FakeDrive, drive_settings, fid, jpeg_bytes, make_client
+from drive import LEGACY_RULES, FakeDrive, drive_settings, fid, jpeg_bytes, make_client
 from PIL import Image, ImageOps
 
 import photos_search.tiered as tiered_mod
@@ -187,7 +187,7 @@ def make_world(router: respx.MockRouter, tmp_path: Path) -> Iterator[Callable[..
     def make(fake: FakeDrive, eng: FakeEngine | None = None, **kw: Any) -> World:
         fake.install(router)
         kw.setdefault("thumb_size", 400)
-        settings = drive_settings(**kw)
+        settings = drive_settings(**{**LEGACY_RULES, **kw})
         index = FaceIndex(tmp_path / f"cache{len(indexes)}" / "index.sqlite3", FAKE_FINGERPRINT)
         indexes.append(index)
         w = build(fake, index, settings, eng or engine(), tmp_path / f"cache{len(indexes) - 1}")

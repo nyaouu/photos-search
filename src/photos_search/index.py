@@ -477,6 +477,34 @@ class FaceIndex:
             det_scores=np.ascontiguousarray(geom[:, 4]),
         )
 
+    def load_face_rolls(self, records: Sequence[ImageRecord]) -> FloatArray:
+        """(F,) in-plane roll in degrees of every cached face of ``records``, in exactly the
+        face order of ``load_face_matrix``: the angle of the face's "down" vector (eye centre to
+        mouth centre) from the image's vertical, so it is independent of the left/right labels
+        (0 = upright, ±90 = sideways, ±180 = upside down). Used by the Tier 1 escalation rules
+        (docs/tiered/DESIGN.md §5.3, ``rotated_face``); never by the matcher."""
+        if not records:
+            return np.zeros(0, dtype=np.float32)
+        with self._lock, self._txn("DEFERRED"):
+            self._fill_want(records)
+            rows = self._conn.execute(
+                f"SELECT faces.kps FROM want {_JOIN_IMAGES} "
+                f"JOIN faces ON faces.image_id = images.id "
+                f"WHERE images.status = 'ok' "
+                f"ORDER BY want.pos, faces.face_idx",
+                (self._fp,),
+            ).fetchall()
+            self._conn.execute("DELETE FROM want")
+        out = np.zeros(len(rows), dtype=np.float32)
+        for i, (blob,) in enumerate(rows):
+            kps = decode_array(blob, (5, 2))
+            eye = (kps[0] + kps[1]) / 2.0
+            mouth = (kps[3] + kps[4]) / 2.0
+            dx, dy = float(mouth[0] - eye[0]), float(mouth[1] - eye[1])
+            angle = float(np.degrees(np.arctan2(dy, dx))) - 90.0  # image y points down
+            out[i] = np.float32((angle + 180.0) % 360.0 - 180.0)
+        return out
+
     # ----------------------------------------------------------------------------- refs
 
     def put_refs(self, refs: Sequence[RefFace]) -> None:

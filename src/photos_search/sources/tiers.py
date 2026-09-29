@@ -212,11 +212,16 @@ def escalations(
     min_face_px: float,
     det_thresh: float,
     max_side: int,
+    rolls: np.ndarray | None = None,
 ) -> dict[str, Escalation]:
     """DESIGN §5.3 rules for Tier 1 rows. ``items[i]`` belongs to ``fm.records[i]`` (all Tier 1
-    rows). Rows that are not indexed are skipped (the caller handles them). First rule wins."""
+    rows). Rows that are not indexed are skipped (the caller handles them). First rule wins.
+    ``rolls`` (per face, degrees, ``FaceIndex.load_face_rolls``) enables ``rotated_face``."""
     if len(items) != len(fm.records):
         raise ValueError("items and face matrix rows differ")
+    if rolls is not None and len(rolls) != fm.embeddings.shape[0]:
+        raise ValueError("rolls and faces differ")
+    max_roll = settings.escalate_face_roll_deg
     all_rows = np.ones(len(fm.records), dtype=np.bool_)
     decisions = tier_results(
         fm,
@@ -277,6 +282,19 @@ def escalations(
                     break
         if reason is not None:
             out[sid] = Escalation(reason, PRIORITY_RISK)
+            continue
+        # 6b. a sideways or upside-down face: the thumbnail is probably not upright (its
+        # landmarks, and so its embedding, cannot be trusted), whatever the metadata says.
+        if (
+            rolls is not None
+            and max_roll > 0
+            and any(
+                abs(float(rolls[f])) > max_roll
+                for f in per_image[i]
+                if float(fm.det_scores[f]) >= det_thresh
+            )
+        ):
+            out[sid] = Escalation("rotated_face", PRIORITY_RISK)
             continue
         # 8. no face (decision faces) and no shadow face
         if res.status is MatchStatus.NO_FACE and settings.escalate_no_face and not shadow_faces:

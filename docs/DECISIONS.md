@@ -1056,3 +1056,27 @@ deleted, so the test count does not drop:
 - The export of a file analysed in the same run comes from the spool (one media request, not
   two).
 The shared test helpers set fast per-class rates, so the suite does not slow down.
+
+### ADR-047 amendment (Phase 5, 2026-09-29): defaults from the parity sweep
+
+These defaults come from `docs/tiered/PARITY.md`: 14,688 configurations × 5 thumbnail sizes, and
+zero lost matches or reviews on every upright rendering of both sets.
+- `thumb_size 1200`, `shadow_det_thresh 0.4`
+- `escalate_band 0.06`, `escalate_band_tiny 0.10`
+- `escalate_small_face_px 48`, `small_face_score_floor 0.15`
+- `escalate_near_min_face 0.2`
+- `escalate_no_face false`: allowed only because the shadow detector is on (QE-10)
+- new rule `rotated_face` with `escalate_face_roll_deg 45`
+
+End to end on `synth`: 34 of 300 images go to `alt=media` (11.3%, all of them matches or band
+cases), and bytes drop 13×. The tier-mechanics tests pin the earlier rule values
+(`tests/drive/__init__.py` `LEGACY_RULES`).
+
+### ADR-044 amendment (Phase 5): a rule that does not trust orientation metadata
+
+`rotated_face` escalates when a decision face's up-vector is more than 45° off vertical. It
+catches an unrotated 180° thumbnail whatever `imageMediaMetadata` says, and it never fires on
+upright thumbnails (their largest angle was 33°). Sideways faces that the thumbnail detector
+misses completely are not caught. If Phase 7 shows that Google serves thumbnails without EXIF
+applied, the default changes to `thumb_orientation = "metadata"` (when `rotation` reflects EXIF)
+or to `escalate_no_face = true`.

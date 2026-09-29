@@ -35,7 +35,15 @@ LINK = CapabilityUrl("https://lh3.googleusercontent.com/drive-storage/tok=s220")
 NOW = datetime(2026, 9, 28, 12, 0, tzinfo=UTC)
 TH, RV, MIN_PX, DET = 0.45, 0.35, 40.0, 0.5
 # 4000 px originals, thumb_size 1600: 0.4 thumbnail px per original px.
-SETTINGS = DriveSettings(thumb_size=1600)
+# The rule values these tests were written for (pinned; the defaults are tuned by ADR-047).
+SETTINGS = DriveSettings(
+    thumb_size=1600,
+    escalate_band=0.05,
+    escalate_no_face=True,
+    escalate_small_face_px=0,
+    small_face_score_floor=0.20,
+    shadow_det_thresh=0.3,
+)
 
 
 def item(

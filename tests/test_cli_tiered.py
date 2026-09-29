@@ -29,7 +29,7 @@ from conftest import (
     save_image,
     unit_vector,
 )
-from drive import BLOCK_HTML, FAKE_KEY, FAST_PACING, FakeDrive, fid, jpeg_bytes
+from drive import BLOCK_HTML, FAKE_KEY, FAST_PACING, LEGACY_RULES, FakeDrive, fid, jpeg_bytes
 from test_cli_drive import csv_rows, files_under, report_json, runner
 
 import photos_search.cli as cli_mod
@@ -111,6 +111,13 @@ def make_tier_env(
         (cli_project.root / "inputs").rmdir()  # Drive only
     monkeypatch.setenv(API_KEY_ENV, KEY)
     clients: list[DriveClient] = []
+
+    # The escalation-rule values these mechanics tests were written for (ADR-047 tunes the
+    # defaults); written as the [drive] toml table so the CLI's own settings use them.
+    rules = "\n".join(
+        f"{k} = {str(v).lower() if isinstance(v, bool) else v}" for k, v in LEGACY_RULES.items()
+    )
+    (cli_project.root / "photos-search.toml").write_text(f"[drive]\n{rules}\n")
 
     def make_client(lookup: ApiKeyLookup, settings: DriveSettings, stop: threading.Event):
         assert lookup.key is not None
