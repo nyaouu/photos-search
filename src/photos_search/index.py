@@ -43,7 +43,7 @@ from photos_search.types import (
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
-SCHEMA_REVISION = 1
+SCHEMA_REVISION = 2
 """Additive, backward-compatible migrations applied on every open (ADR-025). A stored revision
 greater than this is accepted: revisions only ever add columns and tables."""
 
@@ -141,6 +141,14 @@ _REV1_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS drive_items_complete ON drive_items (root_id, complete_listing_id)",
 )
 
+# Revision 2 (docs/tiered/DESIGN.md §3): image metadata of Drive items, so offline ``match`` can
+# evaluate the escalation rules. Each ALTER is guarded by PRAGMA table_info.
+_REV2_DRIVE_ITEM_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("img_width", "ALTER TABLE drive_items ADD COLUMN img_width INTEGER"),
+    ("img_height", "ALTER TABLE drive_items ADD COLUMN img_height INTEGER"),
+    ("img_rotation", "ALTER TABLE drive_items ADD COLUMN img_rotation INTEGER"),
+)
+
 _WANT_DDL = (
     "CREATE TEMP TABLE IF NOT EXISTS want ("
     "pos INTEGER PRIMARY KEY, abs_path TEXT NOT NULL, size INTEGER NOT NULL, "
@@ -207,7 +215,7 @@ _DRIVE_ROOT_COLS = (
 )
 _DRIVE_ITEM_COLS = (
     "file_id, root_id, name, drive_path, rel_path, mime_type, size, md5, modified_time, "
-    "resource_key, web_link, skip_reason, listing_id"
+    "resource_key, web_link, skip_reason, listing_id, img_width, img_height, img_rotation"
 )
 
 
@@ -287,6 +295,10 @@ class FaceIndex:
                 c.execute(_REV1_ADD_VERSION_KEY)
             for stmt in _REV1_DDL:
                 c.execute(stmt)
+            item_cols = {str(r[1]) for r in c.execute("PRAGMA table_info(drive_items)").fetchall()}
+            for name, stmt in _REV2_DRIVE_ITEM_COLUMNS:
+                if name not in item_cols:
+                    c.execute(stmt)
             c.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_revision', ?)",
                 (str(SCHEMA_REVISION),),
@@ -464,6 +476,34 @@ class FaceIndex:
             min_side=min_side.astype(np.float32),
             det_scores=np.ascontiguousarray(geom[:, 4]),
         )
+
+    def load_face_rolls(self, records: Sequence[ImageRecord]) -> FloatArray:
+        """(F,) in-plane roll in degrees of every cached face of ``records``, in exactly the
+        face order of ``load_face_matrix``: the angle of the face's "down" vector (eye centre to
+        mouth centre) from the image's vertical, so it is independent of the left/right labels
+        (0 = upright, ±90 = sideways, ±180 = upside down). Used by the Tier 1 escalation rules
+        (docs/tiered/DESIGN.md §5.3, ``rotated_face``); never by the matcher."""
+        if not records:
+            return np.zeros(0, dtype=np.float32)
+        with self._lock, self._txn("DEFERRED"):
+            self._fill_want(records)
+            rows = self._conn.execute(
+                f"SELECT faces.kps FROM want {_JOIN_IMAGES} "
+                f"JOIN faces ON faces.image_id = images.id "
+                f"WHERE images.status = 'ok' "
+                f"ORDER BY want.pos, faces.face_idx",
+                (self._fp,),
+            ).fetchall()
+            self._conn.execute("DELETE FROM want")
+        out = np.zeros(len(rows), dtype=np.float32)
+        for i, (blob,) in enumerate(rows):
+            kps = decode_array(blob, (5, 2))
+            eye = (kps[0] + kps[1]) / 2.0
+            mouth = (kps[3] + kps[4]) / 2.0
+            dx, dy = float(mouth[0] - eye[0]), float(mouth[1] - eye[1])
+            angle = float(np.degrees(np.arctan2(dy, dx))) - 90.0  # image y points down
+            out[i] = np.float32((angle + 180.0) % 360.0 - 180.0)
+        return out
 
     # ----------------------------------------------------------------------------- refs
 
@@ -670,8 +710,9 @@ class FaceIndex:
             c.executemany(
                 "INSERT INTO drive_items (root_id, file_id, source_id, name, drive_path, "
                 "rel_path, mime_type, size, md5, modified_time, version_key, resource_key, "
-                "web_link, skip_reason, listing_id, complete_listing_id, seen_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "web_link, skip_reason, listing_id, complete_listing_id, seen_at, "
+                "img_width, img_height, img_rotation) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT (root_id, file_id) DO UPDATE SET "
                 "source_id = excluded.source_id, name = excluded.name, "
                 "drive_path = excluded.drive_path, rel_path = excluded.rel_path, "
@@ -681,7 +722,8 @@ class FaceIndex:
                 "skip_reason = excluded.skip_reason, listing_id = excluded.listing_id, "
                 "complete_listing_id = "
                 "COALESCE(excluded.complete_listing_id, complete_listing_id), "
-                "seen_at = excluded.seen_at",
+                "seen_at = excluded.seen_at, img_width = excluded.img_width, "
+                "img_height = excluded.img_height, img_rotation = excluded.img_rotation",
                 [
                     (
                         root.root_id,
@@ -701,6 +743,9 @@ class FaceIndex:
                         lid,
                         complete_lid,
                         now,
+                        it.width,
+                        it.height,
+                        it.rotation,
                     )
                     for it in items
                 ],
@@ -764,7 +809,9 @@ class FaceIndex:
         rows.sort(key=lambda r: (r[12] != last_lid, str(r[4]), str(r[0])))
         taken: set[str] = set()
         out: list[DriveItem] = []
-        for fid, rid, name, dpath, rel, mime, size, md5, mtime, rkey, link, skip, _lid in rows:
+        for row in rows:
+            fid, rid, name, dpath, rel, mime, size, md5, mtime, rkey, link, skip, _lid = row[:13]
+            width, height, rotation = row[13:16]
             key = _casefold_key(str(rel))
             if key in taken:
                 continue
@@ -783,6 +830,9 @@ class FaceIndex:
                     resource_key=rkey,
                     web_link=str(link),
                     skip_reason=None if skip is None else SkipReason(skip),
+                    width=None if width is None else int(width),
+                    height=None if height is None else int(height),
+                    rotation=None if rotation is None else int(rotation),
                 )
             )
         out.sort(key=lambda it: (it.rel_path, it.file_id))

@@ -18,6 +18,7 @@ from photos_search.export import write_reports
 from photos_search.matcher import NOT_INDEXED_ERROR
 from photos_search.sources.base import (
     SOURCE_REPORT_COLUMNS,
+    TIER_REPORT_COLUMNS,
     ReportSources,
     ReportSourceSummary,
     SourceKind,
@@ -151,8 +152,15 @@ def test_sources_add_columns_rows_and_json_keys(tmp_path: Path) -> None:
     )
     table = list(csv.reader(io.StringIO(csv_path.read_text(encoding="utf-8"))))
     header, body = table[0], table[1:]
-    assert tuple(header) == (*REPORT_COLUMNS, *SOURCE_REPORT_COLUMNS)
-    assert header[-4:] == ["source_kind", "source_id", "web_link", "error_reason"]
+    assert tuple(header) == (*REPORT_COLUMNS, *SOURCE_REPORT_COLUMNS, *TIER_REPORT_COLUMNS)
+    assert header[-6:] == [
+        "source_kind",
+        "source_id",
+        "web_link",
+        "error_reason",
+        "analysis_tier",
+        "deferred_reason",
+    ]
     got = [(r[0], r[6], r[7]) for r in body]
     assert got == [
         ('a/b, "q".png', "local", str(R / 'a/b, "q".png')),
@@ -201,10 +209,16 @@ def test_sources_add_columns_rows_and_json_keys(tmp_path: Path) -> None:
             "n_images": 4,
             "skipped": {"google_native": 3, "not_image": 7},
             "errors": ["1 folder error"],
+            "tiers": {},  # appended by ADR-041
+            "complete_analysis": {"analysed": 0, "listed": 4},
         },
     ]
     assert list(doc["sources"][1]["skipped"]) == ["google_native", "not_image"]
-    assert list(doc["results"][0]) == [*REPORT_COLUMNS, *SOURCE_REPORT_COLUMNS]
+    assert list(doc["results"][0]) == [
+        *REPORT_COLUMNS,
+        *SOURCE_REPORT_COLUMNS,
+        *TIER_REPORT_COLUMNS,
+    ]
     assert [r["path"] for r in doc["results"]] == [r[0] for r in body]
 
 

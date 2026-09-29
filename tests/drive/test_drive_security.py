@@ -74,7 +74,9 @@ def _session(router: respx.MockRouter, tmp_path: Path) -> list[BaseException]:
         ident("rate"),
         error_response(429, "error_429_rate_limit.json", headers={"Retry-After": "1"}),
     )
-    fake.fail("media", ident("quota"), error_response(403, "error_403_download_quota.json"))
+    # A per-file error that is not a MEDIA hard block (download_quota_exceeded is one since
+    # ADR-042/ADR-050 and would stop the rest of this session's downloads).
+    fake.fail("media", ident("quota"), error_response(403, "error_403_forbidden.json"))
     fake.media_override[ident("trunc")] = lambda req: httpx.Response(200, content=b"x")
     fake.install(router)
 
@@ -107,7 +109,7 @@ def _session(router: respx.MockRouter, tmp_path: Path) -> list[BaseException]:
     assert evil_route.call_count == 0
     assert {e.reason for e in raised if isinstance(e, FetchError)} == {
         "bad_response",
-        "download_quota_exceeded",
+        "forbidden",
         "truncated",
     }
     client.close()

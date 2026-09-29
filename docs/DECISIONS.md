@@ -904,3 +904,189 @@ with an accurate message. No partial files are left (verified live: 0 temp files
 manifest had 0 entries). Open: the block is keyed to the network, not the API key, and lasts for
 a period Google does not document. A future option is to stop re-downloading for export
 altogether by keeping the analysed bytes for matched files (see the final report's next steps).
+
+## ADR-039: Frozen interface additions for tiered Drive analysis (supersedes ADR-034)
+
+**Status.** Accepted (architect, tiered Phase 2b, 2026-09-28).
+
+**Context.** TIERED_PROMPT asks for thumbnail-first analysis, pacing and breakers per host class,
+a download-once spool, a `deferred` state and a request ledger. ADR-034 kept thumbnails off
+because they had been checked only on synthetic data and the fixed rate limit hid the time gain.
+The live run then showed that media volume, not request rate, triggers Google's block
+(docs/tiered/RECON.md §3).
+
+**Decision.** `sources/base.py` gains the additions listed in docs/tiered/DESIGN.md §10:
+`HostClass`, `AnalysisTier`, `DriveTier`, `ThumbHint`, `FetchedBlob.thumb`, image fields on
+`DriveFileMeta`/`DriveItem`, the new `DriveSettings` fields with range checks, the reasons
+`thumbnail_unavailable`, `bad_thumbnail` and `request_budget`, `TIER_REPORT_COLUMNS`, and
+`SourceRowInfo.analysis_tier/deferred_reason/status`. All of them are additive with defaults, so
+existing callers and fakes keep working. `types.py` is not changed.
+
+**Consequences.** Thumbnails are the default (`tier = "auto"`), with parity validated in
+Phase 5. `tier = "full"` reproduces the previous analysis exactly (a fallback, and the parity
+baseline). ADR-034 is superseded.
+
+## ADR-040: A thumbnail analysis is a version-key variant, not a new cache column
+
+**Context.** Tier 1 rows must be told apart from full-resolution rows. `--drive-tier full` must
+not accept them, and a later Tier 2 row must replace them. Changing `images` or `IndexProtocol`
+would touch `types.py` and every fake.
+
+**Decision.** A Tier 1 row is cached with `version_key = <full key> + "|tier:thumb"`
+(`thumb_version_key`). Faces are stored in original pixels (`decode_thumbnail` sets the scale
+against the original size), so matching, bboxes and `min_face_px` need no change. The planner
+calls `split_fresh` with full-variant records first, then with thumbnail-variant records.
+Offline `match` resolves each Drive record to whichever variant is fresh. The thumbnail size is
+not part of the key.
+
+**Consequences.** There is no schema change for `images`. A row of each variant never coexists
+for one file (same `abs_path` and fingerprint), so the highest tier reached wins. Local
+`version_key` stays `""`.
+
+## ADR-041: `deferred` exists only in Drive reports; tier columns are appended
+
+**Context.** `export._summary` iterates `MatchStatus`. A new member would add a key to every local
+`report.json` and break local byte-identity.
+
+**Decision.** `MatchStatus` is unchanged. A Drive row that is not finished carries
+`SourceRowInfo.status = "deferred"`, and `_source_row` writes that status. Reports of runs with a
+Drive source append `analysis_tier` and `deferred_reason` after `SOURCE_REPORT_COLUMNS`, and
+their JSON `summary` gets `"deferred"`. Local-only reports are byte-identical.
+
+**Consequences.** Consumers of Drive reports see two more columns (append-only) and a new status
+value. Export treats `deferred` like "not indexed" (carried over, never cleaned up).
+
+## ADR-042: Circuit breakers per host class; what counts as a hard block
+
+**Context.** One breaker per client means a media block also stops listing, which was still
+working live (ADR-038). A 200 HTML page where image bytes were expected was retried as an md5
+mismatch.
+
+**Decision.** There are three class breakers (API, MEDIA, THUMB) plus the existing global breaker
+(key, project, daily limit, network). A hard block opens its class breaker at once, with no
+retry: an HTML body with a block marker on any status, `downloadQuotaExceeded` (now RUN scope,
+MEDIA), or `rate_limited` after retries. A THUMB block never escalates to MEDIA; those items are
+deferred. `--drive-wait-on-block` allows one cancellable wait, one probe, and a resume at reduced
+rate per class.
+
+**Consequences.** After a block, the only requests are those already in flight (at most the class
+concurrency). Tests assert the exact request counts.
+
+## ADR-043: OR'ed-parents listing is implemented but off by default
+
+**Context.** Listing several sibling folders in one `files.list` saves requests on deep trees.
+It needs each file's `parents`, which API_NOTES marks as to be verified for API-key callers.
+
+**Decision.** `list_batch_folders` defaults to 1 (one folder per query, today's behavior). With
+a value above 1, a batch whose files lack usable `parents` is re-listed one folder at a time.
+Phase 7 decides the default.
+
+**Consequences.** There is no behavior change until verified. The real folder has one folder,
+so it gains nothing either way.
+
+## ADR-044: Thumbnails are trusted to be upright unless configured otherwise
+
+**Context.** The docs do not say whether `thumbnailLink` images have EXIF orientation applied.
+
+**Decision.** `thumb_orientation = "upright"` (default) uses the thumbnail as displayed.
+`"metadata"` first rotates it clockwise by `imageMediaMetadata.rotation × 90°`. The scale is
+computed from the long sides, which a 90° rotation does not change. Both paths are tested. Phase 7
+checks a handful of real files and sets the default.
+
+**Consequences.** A wrong orientation mostly shows up as `no_face`, which escalates by default
+(`escalate_no_face`).
+
+## ADR-045: Pacing defaults are conservative and per host class
+
+**Decision.** Each class has a token bucket with jitter on waits, AIMD concurrency (the limit
+halves on 429/rate-limit and grows by 1 after 20 healthy responses), and class-wide
+`Retry-After` pauses. Defaults: API 5/s burst 5 concurrency 2→4; THUMB 8/s burst 4 concurrency
+4→8; MEDIA 1/s burst 2 concurrency 2→3. There is a global retry budget of 50 per command and an
+optional `--drive-max-requests`. The legacy `rate_per_s`/`burst` now apply to the API class
+only. Phase 6 tunes these values, and changes are recorded here as amendments.
+
+## ADR-046: Download once through a per-run spool; resume deferred files first
+
+**Decision.** Tier 2 downloads stream to `<cache>/spool/<run>/` (0700, flock, `.part` + rename,
+md5 verified) and are read from there for analysis. Match/review files stay spooled for the
+export, which links or copies them into the export temp path; the others are deleted after
+their chunk. Tier 2 runs in chunks sized to the spool budget (2 GiB), and that chunking is the
+backpressure. Cleanup runs in `finally` and at start (stale run dirs whose lock is free). The
+deferred set of a run is stored in the ledger database, and the next run puts those files first
+in each tier queue.
+
+## ADR-047: Escalation rules (defaults finalized after the parity sweeps)
+
+**Decision.** Escalation rules and defaults, in order: match → band `[review − 0.05, match +
+0.05]` → thumbnail error / too small → no face (`escalate_no_face = true`) → small face
+(`escalate_small_face_px = 0`, off). Phase 5/6 tune the defaults for zero lost matches first,
+then the lowest escalation rate. The final values are recorded here as an amendment.
+
+## ADR-048: The request ledger records shape, never identity
+
+**Decision.** Every HTTP request adds one record with `host_class`, `purpose`, `status`, `bytes`,
+`latency_ms`, `retry` and `outcome`, and nothing else: no URL, query, header, file id or name. The
+records go to `<cache>/drive_ledger.sqlite3` once per command (also on errors and Ctrl+C). The
+`deferred` table stores `drive:<fileId>` plus the reason, only so that deferred files can be
+resumed first.
+
+## ADR-049: Thumbnails are fetched only from `lh<N>.googleusercontent.com`
+
+**Context.** Security review: `*.googleusercontent.com` also serves user-controlled content
+(Compute Engine hosts, Sites, Apps Script, Colab). A strange `thumbnailLink` or redirect could
+make us fetch attacker content and run it through the image decoders.
+
+**Decision.** The THUMB class accepts a first request and every hop only when the host fully
+matches `lh[0-9]{1,2}\.googleusercontent\.com`, over https on the default port, with no userinfo
+and no fragment. The size suffix is rewritten only at the end of the path. The response must be
+`image/jpeg|png|webp|gif` with a matching signature, at most 8 MB, and at most
+`(2 × thumb_size)²` pixels. The MEDIA hop rule (`*.googleusercontent.com`) is unchanged. Any
+new thumbnail host (for example one observed in Phase 7) needs an amendment to this ADR. A link
+whose host does not match is treated as "no thumbnail" (Tier 2).
+
+## ADR-050: Planned changes to existing tests
+
+**Decision.** These existing tests change with the spec's new behavior. They are updated, never
+deleted, so the test count does not drop:
+- Header assertions for Drive runs gain `TIER_REPORT_COLUMNS`.
+- `download_quota_exceeded` is now a MEDIA hard block (ADR-042): the remaining files are
+  `deferred`, not per-file errors.
+- A fetch that times out after its retries is `deferred`, not `error`.
+- Exact sleep lists allow class pauses.
+- The export of a file analysed in the same run comes from the spool (one media request, not
+  two).
+The shared test helpers set fast per-class rates, so the suite does not slow down.
+
+### ADR-047 amendment (Phase 5, 2026-09-29): defaults from the parity sweep
+
+These defaults come from `docs/tiered/PARITY.md`: 14,688 configurations × 5 thumbnail sizes, and
+zero lost matches or reviews on every upright rendering of both sets.
+- `thumb_size 1200`, `shadow_det_thresh 0.4`
+- `escalate_band 0.06`, `escalate_band_tiny 0.10`
+- `escalate_small_face_px 48`, `small_face_score_floor 0.15`
+- `escalate_near_min_face 0.2`
+- `escalate_no_face false`: allowed only because the shadow detector is on (QE-10)
+- new rule `rotated_face` with `escalate_face_roll_deg 45`
+
+End to end on `synth`: 34 of 300 images go to `alt=media` (11.3%, all of them matches or band
+cases), and bytes drop 13×. The tier-mechanics tests pin the earlier rule values
+(`tests/drive/__init__.py` `LEGACY_RULES`).
+
+### ADR-044 amendment (Phase 5): a rule that does not trust orientation metadata
+
+`rotated_face` escalates when a decision face's up-vector is more than 45° off vertical. It
+catches an unrotated 180° thumbnail whatever `imageMediaMetadata` says, and it never fires on
+upright thumbnails (their largest angle was 33°). Sideways faces that the thumbnail detector
+misses completely are not caught. If Phase 7 shows that Google serves thumbnails without EXIF
+applied, the default changes to `thumb_orientation = "metadata"` (when `rotation` reflects EXIF)
+or to `escalate_no_face = true`.
+
+### ADR-045 amendment (Phase 6, 2026-09-29): pacing defaults confirmed
+
+Simulated-Google benchmark (`benchmarks/TIERED_RESULTS.md`): with the defaults, 0 blocks and 0
+429s on 300 images, 34 `alt=media` requests. Full mode was blocked in every run, with either pacing.
+- Media at 2/s (22% faster) is not adopted, because of the real block pace.
+- Thumbnails at 16/s were blocked.
+- Changes to jitter and the AIMD step are under 1%.
+
+The defaults are unchanged.

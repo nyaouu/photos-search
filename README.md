@@ -75,6 +75,8 @@ uv run photos-search run --drive "https://drive.google.com/drive/folders/<folder
 
 Photos are processed locally, matched against your reference faces, and matched/borderline results are exported. Everything is cached, so re-runs are instant. See the [Google Drive section in USAGE.md](docs/USAGE.md#google-drive) for full setup and commands.
 
+**Few downloads, gentle on Google.** Every photo is first analysed from its small Drive thumbnail (about 1200 px). The full original is downloaded only when a photo matches, or when the thumbnail leaves any doubt (a score near the thresholds, tiny faces, a sideways face, a thumbnail that failed). Each original is downloaded at most once per run and is reused for the export. Requests are paced per host. If Google blocks one host, nothing more is sent to it, and the unfinished photos are marked `deferred` and taken first on the next run. The summary shows `complete: N/N analysed` and a line with the request counts. See [docs/tiered/USAGE.md](docs/tiered/USAGE.md) for how this works, the tuning flags, and what to do if Google blocks your network.
+
 ## Commands
 
 | Command | Purpose |
@@ -88,6 +90,7 @@ Photos are processed locally, matched against your reference faces, and matched/
 | `doctor` | Report environment, providers, models, fingerprint, cache stats |
 | `cache clear` | Delete all cached faces and refs (all fingerprints); run again to re-index |
 | `drive ls URL` | List a Drive folder without caching or downloading (read-only preview) |
+| `drive stats [--runs N]` | Google request counts of the last Drive runs (from the local request ledger) |
 
 ## Choosing good ref photos
 

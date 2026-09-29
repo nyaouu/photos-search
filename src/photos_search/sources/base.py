@@ -23,6 +23,7 @@ Ownership of the implementations (DESIGN §3):
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import re
 import threading
@@ -68,6 +69,16 @@ SOURCE_REPORT_COLUMNS: Final[tuple[str, ...]] = (
 )
 """Appended after ``types.REPORT_COLUMNS`` ONLY when a run includes a Drive source (ADR-027)."""
 
+TIER_REPORT_COLUMNS: Final[tuple[str, ...]] = ("analysis_tier", "deferred_reason")
+"""Appended after ``SOURCE_REPORT_COLUMNS`` in the same reports (ADR-041; append-only)."""
+
+DEFERRED_STATUS: Final = "deferred"
+"""Report ``status`` of a Drive image that is not finished this run (ADR-041). Not a
+``MatchStatus`` member, so local-only reports never change."""
+
+THUMB_VERSION_SUFFIX: Final = "|tier:thumb"
+"""Appended to a Drive ``version_key`` for a cached Tier 1 (thumbnail) analysis (ADR-040)."""
+
 API_KEY_ENV: Final = "PHOTOS_SEARCH_DRIVE_API_KEY"
 DOTENV_FILENAME: Final = ".env"
 """Looked up in the current working directory; read with ``dotenv_values`` (never exported)."""
@@ -107,18 +118,41 @@ SUPPORTED_IMAGE_MIME_TYPES: Final[frozenset[str]] = frozenset(
 LIST_PAGE_SIZE: Final = 1000
 """Always sent explicitly: the server default differs between My Drive and shared drives."""
 
+IMAGE_FIELDS: Final = "thumbnailLink,hasThumbnail,imageMediaMetadata(width,height,rotation)"
+"""Per-file fields that Tier 1 needs (docs/tiered/DESIGN.md §3, API_NOTES §1)."""
+
 LIST_FIELDS: Final = (
     "nextPageToken,incompleteSearch,files(id,name,mimeType,size,md5Checksum,modifiedTime,"
-    "resourceKey,webViewLink,shortcutDetails,capabilities/canDownload)"
+    f"resourceKey,webViewLink,shortcutDetails,capabilities/canDownload,{IMAGE_FIELDS})"
 )
-"""``fields`` for ``files.list`` (API_NOTES §2). A typo gives HTTP 400 on every call; tested.
-Thumbnail fields are deliberately absent (thumbnails are a Phase 6 design only, ADR-034)."""
+"""``fields`` for ``files.list`` (API_NOTES §2). A typo gives HTTP 400 on every call; tested."""
+
+LIST_FIELDS_WITH_PARENTS: Final = LIST_FIELDS[:-1] + ",parents)"
+"""``fields`` for an OR'ed-parents listing of several folders (ADR-043)."""
 
 GET_FIELDS: Final = (
     "id,name,mimeType,size,md5Checksum,modifiedTime,resourceKey,webViewLink,"
-    "shortcutDetails,capabilities/canDownload,driveId"
+    f"shortcutDetails,capabilities/canDownload,driveId,{IMAGE_FIELDS}"
 )
-"""``fields`` for ``files.get`` metadata calls (root resolution, file-shortcut targets)."""
+"""``fields`` for ``files.get`` metadata calls (root resolution, file-shortcut targets, T8
+thumbnail refreshes)."""
+
+THUMB_HOST_RE: Final = re.compile(r"lh[0-9]{1,2}\.googleusercontent\.com")
+"""A ``thumbnailLink`` (and every redirect hop of a thumbnail fetch) is fetched only when its
+lower-cased host fully matches this pattern, over https on the default port, without userinfo.
+Never with the API key or cookies. ``*.googleusercontent.com`` as a whole is NOT trusted for
+thumbnails (it includes user-controlled hosts); widening this list needs an ADR (ADR-049)."""
+
+THUMB_IMAGE_MAGIC: Final[tuple[bytes, ...]] = (
+    b"\xff\xd8\xff",  # JPEG
+    b"\x89PNG\r\n\x1a\n",  # PNG
+    b"GIF87a",
+    b"GIF89a",
+)
+"""Accepted thumbnail body signatures (WebP is checked separately: ``RIFF....WEBP``)."""
+
+LIST_BATCH_QUERY_MAX: Final = 30
+"""Upper bound of folders in one OR'ed-parents query (API_NOTES §4)."""
 
 DRIVE_TEMP_NAME_RE: Final = re.compile(r"^\..+\.tmp-\d+$")
 """Drive export temp files ``.<name>.tmp-<pid>``. Sanitized names never start with ``.``, so a
@@ -152,6 +186,55 @@ class LinkKind(StrEnum):
     FOLDER = "folder"
     FILE = "file"
     UNKNOWN = "unknown"
+
+
+class HostClass(StrEnum):
+    """Pacing and breaker classes (docs/tiered/DESIGN.md §7-8, ADR-042, ADR-045)."""
+
+    API = "api"
+    """``www.googleapis.com`` metadata and listing calls."""
+    MEDIA = "media"
+    """``alt=media`` downloads and their ``googleusercontent`` redirect hops."""
+    THUMB = "thumb"
+    """``thumbnailLink`` fetches (``lh<N>.googleusercontent.com``; never the API key)."""
+
+
+class RequestPurpose(StrEnum):
+    """Why a request was sent (request ledger, ADR-048)."""
+
+    LIST = "list"
+    GET = "get"
+    REFRESH = "refresh"
+    PROBE = "probe"
+    DOCTOR = "doctor"
+    THUMBNAIL = "thumbnail"
+    MEDIA_ANALYSIS = "media_analysis"
+    MEDIA_EXPORT = "media_export"
+    HOP = "hop"
+
+
+class AnalysisTier(StrEnum):
+    """Which bytes a cached Drive analysis came from (report column ``analysis_tier``)."""
+
+    FULL = "full"
+    THUMBNAIL = "thumbnail"
+
+
+class DriveTier(StrEnum):
+    """``--drive-tier`` (ADR-039)."""
+
+    AUTO = "auto"
+    THUMBNAIL_ONLY = "thumbnail-only"
+    FULL = "full"
+
+
+class ThumbOrientation(StrEnum):
+    """How a thumbnail's orientation is treated (ADR-044)."""
+
+    UPRIGHT = "upright"
+    """Trust that ``thumbnailLink`` images are displayed upright (EXIF applied by Google)."""
+    METADATA = "metadata"
+    """Rotate clockwise by ``imageMediaMetadata.rotation`` x 90 degrees before analysis."""
 
 
 class SkipReason(StrEnum):
@@ -230,6 +313,14 @@ class DriveErrorReason(StrEnum):
     BAD_REQUEST = "bad_request"
     BAD_RESPONSE = "bad_response"
     CANCELLED = "cancelled"
+    THUMBNAIL_UNAVAILABLE = "thumbnail_unavailable"
+    """The thumbnail host answered 403/404/410 (expired or missing link): escalate, or refresh."""
+    BAD_THUMBNAIL = "bad_thumbnail"
+    """The thumbnail response was not an accepted image (type, signature, size)."""
+    REQUEST_BUDGET = "request_budget"
+    """``--drive-max-requests`` is used up: nothing more is sent this command."""
+    NO_THUMBNAIL = "no_thumbnail"
+    """``--drive-tier thumbnail-only`` and the file has no usable thumbnail (never downloaded)."""
 
 
 class ErrorScope(StrEnum):
@@ -266,11 +357,49 @@ DEFAULT_SCOPES: Final[Mapping[DriveErrorReason, ErrorScope]] = {
     DriveErrorReason.RATE_LIMITED: ErrorScope.RUN,
     DriveErrorReason.AUTOMATED_TRAFFIC: ErrorScope.RUN,
     DriveErrorReason.NETWORK: ErrorScope.RUN,
+    DriveErrorReason.DOWNLOAD_QUOTA_EXCEEDED: ErrorScope.RUN,
+    DriveErrorReason.REQUEST_BUDGET: ErrorScope.RUN,
 }
 """Reasons not listed default to ``ErrorScope.ITEM`` (one file). ``rate_limited`` and ``network``
 are raised only after all retries, which signals a systemic problem, so they are RUN scope and
 trip the breaker. A NOT_FOUND / FORBIDDEN on a root is raised with ``scope=ErrorScope.ROOT``
-explicitly by ``resolve_link``."""
+explicitly by ``resolve_link``. ``download_quota_exceeded`` is RUN scope since ADR-042 (it opens
+the MEDIA class breaker instead of letting every file try)."""
+
+CLASS_BREAKER_REASONS: Final[frozenset[DriveErrorReason]] = frozenset(
+    {
+        DriveErrorReason.AUTOMATED_TRAFFIC,
+        DriveErrorReason.DOWNLOAD_QUOTA_EXCEEDED,
+        DriveErrorReason.RATE_LIMITED,
+    }
+)
+"""RUN-scope reasons that open only the breaker of the host class that answered them
+(ADR-042). Every other RUN-scope reason (key, project, daily limit, network, request budget)
+opens the global breaker, which blocks every class."""
+
+HARD_BLOCK_REASONS: Final[frozenset[DriveErrorReason]] = frozenset(
+    {DriveErrorReason.AUTOMATED_TRAFFIC, DriveErrorReason.DOWNLOAD_QUOTA_EXCEEDED}
+)
+"""Never retried; open their class breaker on the first response (ADR-042)."""
+
+DEFERRED_REASONS: Final[frozenset[str]] = frozenset(
+    {
+        DriveErrorReason.AUTOMATED_TRAFFIC,
+        DriveErrorReason.DOWNLOAD_QUOTA_EXCEEDED,
+        DriveErrorReason.RATE_LIMITED,
+        DriveErrorReason.SERVER_ERROR,
+        DriveErrorReason.NETWORK,
+        DriveErrorReason.TIMEOUT,
+        DriveErrorReason.TRUNCATED,
+        DriveErrorReason.MD5_MISMATCH,
+        DriveErrorReason.CANCELLED,
+        DriveErrorReason.REQUEST_BUDGET,
+        DriveErrorReason.DAILY_LIMIT,
+        "needs_full_check",
+    }
+)
+"""Fetch-failure reasons that make a Drive row ``deferred`` (retried first next run) instead of a
+final ``error`` (ADR-041, DESIGN §9 T7)."""
 
 USER_MESSAGES: Final[Mapping[DriveErrorReason, str]] = {
     DriveErrorReason.MISSING_KEY: (
@@ -317,6 +446,17 @@ USER_MESSAGES: Final[Mapping[DriveErrorReason, str]] = {
     DriveErrorReason.BAD_REQUEST: "Google Drive rejected the request (HTTP 400)",
     DriveErrorReason.BAD_RESPONSE: "Google Drive sent a response that could not be understood",
     DriveErrorReason.CANCELLED: "cancelled",
+    DriveErrorReason.THUMBNAIL_UNAVAILABLE: (
+        "the Google Drive thumbnail is not available (expired or missing link)"
+    ),
+    DriveErrorReason.BAD_THUMBNAIL: "the Google Drive thumbnail is not a usable image",
+    DriveErrorReason.REQUEST_BUDGET: (
+        "the request budget (--drive-max-requests) is used up; the rest is deferred to the next run"
+    ),
+    DriveErrorReason.NO_THUMBNAIL: (
+        "no usable Google Drive thumbnail (--drive-tier thumbnail-only never downloads originals "
+        "for analysis)"
+    ),
 }
 """Plain-language messages (DESIGN §7.3). Messages never contain the API key or a URL with it."""
 
@@ -405,6 +545,59 @@ def redact(text: str, secrets: Iterable[SecretStr | str] = ()) -> str:
     return _KEY_HEADER_RE.sub(lambda m: m.group(1) + REDACTED, text)
 
 
+_THUMB_URL_RE = re.compile(
+    r"https?://[A-Za-z0-9.-]*googleusercontent\.com(?:[/?#][^\s\"'<>]*)?"
+    r"|[A-Za-z0-9.-]*googleusercontent\.com[/?#][^\s\"'<>]*",
+    re.IGNORECASE,
+)
+
+
+def redact_urls(text: str) -> str:
+    """``redact`` plus: any ``googleusercontent.com`` URL (thumbnail and media capability links)
+    becomes ``[REDACTED-URL]``. Used on every Drive error and log text."""
+    return _THUMB_URL_RE.sub("[REDACTED-URL]", redact(text))
+
+
+class CapabilityUrl:
+    """A short-lived URL that grants access by itself (``thumbnailLink``). Like ``SecretStr``:
+    ``repr``/``str``/``format`` are masked, it cannot be pickled, and ``get_url()`` is used only by
+    the thumbnail fetcher. Never persisted, logged, reported or put in an exception."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str) -> None:
+        if not value or not value.strip():
+            raise ValueError("capability URL must be a non-empty string")
+        self._value = value.strip()
+
+    def get_url(self) -> str:
+        return self._value
+
+    def __repr__(self) -> str:
+        return "CapabilityUrl('**********')"
+
+    def __str__(self) -> str:
+        return "**********"
+
+    def __format__(self, format_spec: str) -> str:
+        return str(self)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, CapabilityUrl) and other._value == self._value
+
+    def __hash__(self) -> int:
+        return hash(self._value)
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("CapabilityUrl cannot be pickled")
+
+    def __copy__(self) -> CapabilityUrl:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, object]) -> CapabilityUrl:
+        return self
+
+
 class RedactingFilter(logging.Filter):
     """Handler filter that redacts the final message, the traceback and the stack text.
 
@@ -418,16 +611,16 @@ class RedactingFilter(logging.Filter):
     _formatter = logging.Formatter()
 
     def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = redact(record.getMessage())
+        record.msg = redact_urls(record.getMessage())
         record.args = None
         if record.exc_info:
             if not record.exc_text:
                 record.exc_text = self._formatter.formatException(record.exc_info)
             record.exc_info = None
         if record.exc_text:
-            record.exc_text = redact(record.exc_text)
+            record.exc_text = redact_urls(record.exc_text)
         if record.stack_info:
-            record.stack_info = redact(record.stack_info)
+            record.stack_info = redact_urls(record.stack_info)
         return True
 
 
@@ -466,7 +659,7 @@ class DriveError(Exception):
         self.reason = reason
         self.status = status
         self.scope = scope if scope is not None else DEFAULT_SCOPES.get(reason, ErrorScope.ITEM)
-        self.message = redact(message if message else USER_MESSAGES[reason])
+        self.message = redact_urls(message if message else USER_MESSAGES[reason])
         super().__init__(self.message)
 
     @property
@@ -555,6 +748,51 @@ class CircuitBreaker:
         if err is not None:
             raise DriveCircuitOpen(err)
 
+    def reset(self) -> None:
+        """Close the breaker again. Used ONLY by a class breaker after a successful
+        ``--drive-wait-on-block`` probe (ADR-042); the global breaker never closes."""
+        with self._lock:
+            self._error = None
+
+
+class CompositeBreaker(CircuitBreaker):
+    """``DriveClient.breaker``: the GLOBAL breaker plus a read-only view of the class breakers.
+
+    ``trip``/``check``/``reset`` act on the global breaker only (a key, project, daily-limit,
+    network or request-budget problem stops every class). ``error`` and ``is_open`` also report
+    an open class breaker (global first, then the class that opened first), so callers that ask
+    "did Google stop us?" see a MEDIA or THUMB block too (ADR-042)."""
+
+    __slots__ = ("_classes",)
+
+    def __init__(self, classes: Mapping[HostClass, CircuitBreaker]) -> None:
+        super().__init__()
+        self._classes = dict(classes)
+
+    @property
+    def global_error(self) -> DriveError | None:
+        with self._lock:
+            return self._error
+
+    @property
+    def error(self) -> DriveError | None:
+        err = self.global_error
+        if err is not None:
+            return err
+        for host in (HostClass.MEDIA, HostClass.THUMB, HostClass.API):
+            b = self._classes.get(host)
+            if b is not None and b.error is not None:
+                return b.error
+        return None
+
+    def check(self) -> None:
+        err = self.global_error
+        if err is not None:
+            raise DriveCircuitOpen(err)
+
+    def open_classes(self) -> tuple[HostClass, ...]:
+        return tuple(h for h, b in self._classes.items() if b.is_open)
+
 
 class FetchError(Exception):
     """Per-item content fetch failure raised by a ``FetchFn`` (ADR-026, ADR-036).
@@ -567,7 +805,7 @@ class FetchError(Exception):
 
     def __init__(self, reason: str, message: str, *, suppressed: bool = False) -> None:
         self.reason = str(reason)
-        self.message = redact(message)
+        self.message = redact_urls(message)
         self.suppressed = suppressed
         super().__init__(self.message)
 
@@ -621,6 +859,39 @@ def drive_version_key(md5: str | None, size: int, modified_time: str) -> str:
     return f"size:{size}|modified:{modified_time}"
 
 
+def thumb_version_key(version_key: str) -> str:
+    """The cache ``version_key`` of a Tier 1 (thumbnail) analysis of that version (ADR-040)."""
+    return version_key + THUMB_VERSION_SUFFIX
+
+
+def is_thumb_version_key(version_key: str) -> bool:
+    return version_key.endswith(THUMB_VERSION_SUFFIX)
+
+
+@dataclass(frozen=True, slots=True)
+class ThumbHint:
+    """Carried by a thumbnail ``FetchedBlob`` so the decoder can express faces in ORIGINAL
+    pixels (DESIGN §5.2, ADR-040). Width/height are ``imageMediaMetadata`` values."""
+
+    orig_width: int
+    orig_height: int
+    rotation: int = 0
+    """``imageMediaMetadata.rotation`` (clockwise quarter turns), used only when
+    ``thumb_orientation == "metadata"``."""
+    requested_px: int = 0
+    """The ``=s<N>`` size that was asked for (the too-small guard compares against it)."""
+    orientation: str = "upright"
+    """A ``ThumbOrientation`` value."""
+
+    @property
+    def orig_long(self) -> int:
+        return max(self.orig_width, self.orig_height)
+
+    @property
+    def orig_short(self) -> int:
+        return min(self.orig_width, self.orig_height)
+
+
 class FetchedBlob:
     """Fetched file content plus its reservation in the in-flight byte budget.
 
@@ -628,11 +899,23 @@ class FetchedBlob:
     reservation, so the budget covers download AND decode (ADR-026).
     """
 
-    __slots__ = ("_data", "_release")
+    __slots__ = ("_data", "_release", "_thumb")
 
-    def __init__(self, data: bytes, release: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self,
+        data: bytes,
+        release: Callable[[], None] | None = None,
+        *,
+        thumb: ThumbHint | None = None,
+    ) -> None:
         self._data: bytes | None = data
         self._release = release
+        self._thumb = thumb
+
+    @property
+    def thumb(self) -> ThumbHint | None:
+        """Set for a Tier 1 thumbnail: ``pipeline`` decodes it with ``decode_thumbnail``."""
+        return self._thumb
 
     @property
     def data(self) -> bytes:
@@ -690,8 +973,45 @@ DRIVE_SETTING_RANGES: Final[Mapping[str, tuple[float, float]]] = {
     "burst": (1, 100),
     "max_file_mb": (1, 2048),
     "inflight_mb": (1, 16384),
+    "thumb_size": (320, 4096),
+    "max_thumb_mb": (1, 64),
+    "thumb_refresh_after_s": (0.0, 86400.0),
+    "escalate_band": (0.0, 0.5),
+    "escalate_band_tiny": (0.0, 0.5),
+    "escalate_small_face_px": (0, 1000),
+    "small_face_score_floor": (-1.0, 1.0),
+    "escalate_near_min_face": (0.0, 1.0),
+    "shadow_det_thresh": (0.0, 1.0),
+    "recent_modified_s": (0.0, 86400.0),
+    "escalate_face_roll_deg": (0.0, 180.0),
+    "list_batch_folders": (1, 30),
+    "api_rate": (0.1, 100.0),
+    "api_burst": (1, 100),
+    "api_start": (1, 32),
+    "api_max": (1, 32),
+    "thumb_rate": (0.1, 100.0),
+    "thumb_burst": (1, 100),
+    "thumb_start": (1, 32),
+    "thumb_max": (1, 32),
+    "media_rate": (0.01, 100.0),
+    "media_burst": (1, 100),
+    "media_start": (1, 32),
+    "media_max": (1, 32),
+    "jitter": (0.0, 1.0),
+    "aimd_increase_after": (1, 100000),
+    "media_mbps": (0.0, 10000.0),
+    "retry_budget": (0, 100000),
+    "max_requests": (0, 10_000_000),
+    "wait_on_block_min": (0.0, 180.0),
+    "spool_mb": (1, 1_000_000),
 }
 """Inclusive bounds checked by ``DriveSettings.__post_init__``."""
+
+DRIVE_SETTING_CHOICES: Final[Mapping[str, frozenset[str]]] = {
+    "tier": frozenset(t.value for t in DriveTier),
+    "thumb_orientation": frozenset(o.value for o in ThumbOrientation),
+}
+"""Allowed values of the string settings."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -718,17 +1038,108 @@ class DriveSettings:
     max_file_mb: int = 200
     inflight_mb: int = 512
 
+    # -- tiers (docs/tiered/DESIGN.md §5, ADR-039, ADR-047) ------------------------------------
+    tier: str = "auto"
+    """``auto`` | ``thumbnail-only`` | ``full`` (``DriveTier``)."""
+    thumb_size: int = 1200
+    """Requested thumbnail long side (``=s<N>``)."""
+    thumb_orientation: str = "upright"
+    """``ThumbOrientation`` value (ADR-044)."""
+    max_thumb_mb: int = 8
+    thumb_refresh_after_s: float = 1800.0
+    """T8: refresh an expired ``thumbnailLink`` with ``files.get`` only when the listing is
+    older than this."""
+    escalate_band: float = 0.06
+    """Score band around the thresholds, ``[review - band(px), match + band(px)]``, for faces of
+    at least 112 px at thumbnail scale; smaller faces widen linearly to ``escalate_band_tiny``."""
+    escalate_band_tiny: float = 0.10
+    escalate_no_face: bool = False
+    escalate_small_face_px: int = 48
+    """Escalate when a face's min side at thumbnail scale is below this (0 = off) and its own
+    score is at least ``small_face_score_floor``, without a confident match."""
+    small_face_score_floor: float = 0.15
+    escalate_near_min_face: float = 0.2
+    """Escalate a face whose original-pixel size is within this fraction of ``min_face_px`` and
+    whose unmasked score reaches the band (0 = off)."""
+    shadow_det_thresh: float = 0.4
+    """Tier 1 also detects faces down to this detector score ("shadow" faces, never used for the
+    decision); a shadow face that reaches the band escalates (0 = off)."""
+    escalate_face_roll_deg: float = 45.0
+    """Escalate when a detected face's in-plane roll exceeds this (the thumbnail is probably not
+    upright, whatever the metadata says; 0 = off)."""
+    escalate_orientation_mismatch: bool = True
+    """Escalate when the thumbnail's aspect disagrees with the metadata width/height."""
+    recent_modified_s: float = 600.0
+    """Escalate files modified this recently (the thumbnail may still be the old version)."""
+    list_batch_folders: int = 1
+    """Folders per OR'ed-parents ``files.list`` query (1 = off; ADR-043)."""
+
+    # -- pacing per host class (DESIGN §7, ADR-045) --------------------------------------------
+    api_rate: float = 5.0
+    api_burst: int = 5
+    api_start: int = 2
+    api_max: int = 4
+    thumb_rate: float = 8.0
+    thumb_burst: int = 4
+    thumb_start: int = 4
+    thumb_max: int = 8
+    media_rate: float = 1.0
+    media_burst: int = 2
+    media_start: int = 2
+    media_max: int = 3
+    jitter: float = 0.25
+    """Extra random wait, as a fraction of one token interval, when a request has to wait."""
+    aimd_increase_after: int = 20
+    media_mbps: float = 0.0
+    """MEDIA byte-rate cap in MB/s (0 = off)."""
+    retry_budget: int = 50
+    """Retries allowed per command across all requests (0 = no retries)."""
+    max_requests: int = 0
+    """Hard cap on HTTP requests per command (0 = unlimited)."""
+    wait_on_block_min: float = 0.0
+    """Minutes to wait after a class block before one probe (0 = stop at once)."""
+    spool_mb: int = 2048
+    """Download-once spool budget (T4)."""
+
     def __post_init__(self) -> None:
         """Raise ValueError on an out-of-range value (``config`` wraps it in ConfigError)."""
         for name, (lo, hi) in DRIVE_SETTING_RANGES.items():
             value: float = getattr(self, name)
-            if not lo <= value <= hi:
+            if isinstance(value, bool) or not lo <= value <= hi:
                 raise ValueError(f"drive setting {name} must be in [{lo}, {hi}] (got {value})")
+        for name, choices in DRIVE_SETTING_CHOICES.items():
+            value_s = getattr(self, name)
+            if value_s not in choices:
+                raise ValueError(
+                    f"drive setting {name} must be one of {', '.join(sorted(choices))} "
+                    f"(got {value_s!r})"
+                )
         if self.inflight_mb < self.max_file_mb:
             raise ValueError(
                 f"drive setting inflight_mb ({self.inflight_mb}) must be >= "
                 f"max_file_mb ({self.max_file_mb})"
             )
+        for cls in ("api", "thumb", "media"):
+            if getattr(self, f"{cls}_start") > getattr(self, f"{cls}_max"):
+                raise ValueError(f"drive setting {cls}_start must be <= {cls}_max")
+        if self.escalate_band_tiny < self.escalate_band:
+            raise ValueError("drive setting escalate_band_tiny must be >= escalate_band")
+
+    @property
+    def drive_tier(self) -> DriveTier:
+        return DriveTier(self.tier)
+
+    @property
+    def thumb_orientation_mode(self) -> ThumbOrientation:
+        return ThumbOrientation(self.thumb_orientation)
+
+    @property
+    def max_thumb_bytes(self) -> int:
+        return self.max_thumb_mb * 1024 * 1024
+
+    @property
+    def spool_bytes(self) -> int:
+        return self.spool_mb * 1024 * 1024
 
     @property
     def max_file_bytes(self) -> int:
@@ -784,6 +1195,16 @@ class DriveFileMeta:
     shortcut_target_mime_type: str | None = None
     shortcut_target_resource_key: str | None = None
     drive_id: str | None = None
+    thumbnail_link: CapabilityUrl | None = field(default=None, repr=False)
+    """``thumbnailLink`` (short-lived capability URL; memory only, never logged or cached)."""
+    has_thumbnail: bool | None = None
+    width: int | None = None
+    """``imageMediaMetadata.width`` (None when absent or not a positive integer)."""
+    height: int | None = None
+    rotation: int | None = None
+    """``imageMediaMetadata.rotation``: clockwise quarter turns (0-3), None when absent."""
+    parents: tuple[str, ...] = ()
+    """Only requested by OR'ed-parents listings (ADR-043)."""
 
     @property
     def is_folder(self) -> bool:
@@ -868,6 +1289,12 @@ class DriveItem:
     skip_reason: SkipReason | None = None
     """``TOO_LARGE`` or ``CANNOT_DOWNLOAD`` for a reported skip (never indexed, report row only);
     None for an indexable image. Cached in ``drive_items.skip_reason``."""
+    width: int | None = None
+    """``imageMediaMetadata`` width/height/rotation (cached in ``drive_items``, revision 2)."""
+    height: int | None = None
+    rotation: int | None = None
+    thumbnail_link: CapabilityUrl | None = field(default=None, repr=False, compare=False)
+    """Memory only (from this run's listing); never cached, logged or reported (ADR-039)."""
 
     @property
     def source_id(self) -> str:
@@ -876,6 +1303,20 @@ class DriveItem:
     @property
     def version_key(self) -> str:
         return drive_version_key(self.md5, self.size, self.modified_time)
+
+    @property
+    def dims_known(self) -> bool:
+        return bool(self.width and self.height and self.width > 0 and self.height > 0)
+
+    @property
+    def orig_long(self) -> int:
+        """Long side of the original in pixels (0 when unknown)."""
+        return max(self.width or 0, self.height or 0) if self.dims_known else 0
+
+    def thumb_record(self) -> ImageRecord:
+        """The record of a Tier 1 analysis of this item (``version_key`` variant, ADR-040)."""
+        record = self.to_record()
+        return dataclasses.replace(record, version_key=thumb_version_key(self.version_key))
 
     @property
     def resource_keys(self) -> dict[str, str]:
@@ -1044,6 +1485,12 @@ class SourceRowInfo:
     """``RowErrorReason``, ``DriveErrorReason`` or ``SkipReason`` value; "" when no error."""
     error: str | None = None
     """Replaces the row's ``error`` text when set (a fetch failure or a skip, redacted)."""
+    analysis_tier: str = ""
+    """``AnalysisTier`` value of the cached analysis the row comes from ("" when none)."""
+    deferred_reason: str = ""
+    """Why the row is ``deferred`` ("" when it is not)."""
+    status: str | None = None
+    """Replaces the row's ``status`` when set (``DEFERRED_STATUS``; ADR-041)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1061,6 +1508,10 @@ class ReportSourceSummary:
     n_images: int = 0
     skipped: Mapping[str, int] = field(default_factory=dict)
     errors: tuple[str, ...] = ()
+    tiers: Mapping[str, int] = field(default_factory=dict)
+    """Drive: images per ``AnalysisTier`` value of their cached analysis (T7)."""
+    n_analysed: int = 0
+    """Drive: images with a final status (everything except ``deferred``) out of ``n_images``."""
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -1144,7 +1595,11 @@ class Source(Protocol):
 
 @runtime_checkable
 class DriveDownloader(Protocol):
-    """What ``export_drive_results`` needs to fetch an original (``DriveSource`` provides it)."""
+    """What ``export_drive_results`` needs to fetch an original (``DriveSource`` provides it).
+
+    Optional (duck-typed, not part of the protocol so existing fakes still satisfy it):
+    ``has_local(item) -> bool``, True when ``download_to`` can serve the item without a request
+    (the T4 spool); export then tries it even after the MEDIA breaker opened (review CR-8)."""
 
     def download_to(self, item: DriveItem, dest: Path) -> int:
         """Stream ``item`` into ``dest`` (a temp path chosen by the caller), verify size and
@@ -1166,7 +1621,11 @@ class DriveClientProtocol(Protocol):
         ...
 
     def get_metadata(
-        self, file_id: str, *, resource_keys: Mapping[str, str] | None = None
+        self,
+        file_id: str,
+        *,
+        resource_keys: Mapping[str, str] | None = None,
+        purpose: RequestPurpose = RequestPurpose.GET,
     ) -> DriveFileMeta: ...
 
     def list_children(
@@ -1185,9 +1644,11 @@ class DriveClientProtocol(Protocol):
         expected_size: int | None,
         md5: str | None,
         resource_keys: Mapping[str, str] | None = None,
+        purpose: RequestPurpose = RequestPurpose.MEDIA_EXPORT,
     ) -> int:
         """Stream to ``dest`` opened with ``O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW``; verify,
-        fsync, return the byte count (no byte-budget reservation)."""
+        fsync, return the byte count (no byte-budget reservation). ``purpose`` only labels the
+        request in the ledger (``media_analysis`` for spooled Tier 2 downloads)."""
         ...
 
     def download_bytes(
@@ -1197,10 +1658,28 @@ class DriveClientProtocol(Protocol):
         expected_size: int | None,
         md5: str | None,
         resource_keys: Mapping[str, str] | None = None,
+        purpose: RequestPurpose = RequestPurpose.MEDIA_ANALYSIS,
     ) -> FetchedBlob:
         """Reserve ``expected_size`` (or ``max_file_bytes`` when None) in the byte budget,
         stream into memory with the per-file cap, verify, and return the blob holding the
         reservation until ``close()``. Callers pass ``DriveItem.expected_size`` (0 = unknown)."""
+        ...
+
+    def breaker_for(self, host: HostClass) -> CircuitBreaker:
+        """The breaker of one host class (ADR-042). ``breaker`` (above) is the global one; a
+        request of class ``host`` is refused when either is open."""
+        ...
+
+    def fetch_thumbnail(
+        self,
+        link: CapabilityUrl,
+        *,
+        hint: ThumbHint,
+        validate: Callable[[bytes], None] | None = None,
+    ) -> FetchedBlob:
+        """GET a ``thumbnailLink`` at ``hint.requested_px`` through the THUMB controller: no API
+        key, no cookies, host ``THUMB_HOST_RE`` only (also every hop), image signature checked,
+        capped at ``max_thumb_bytes``. Returns a blob carrying ``hint`` (DESIGN §5.2)."""
         ...
 
     def validate_key(self) -> KeyCheck: ...

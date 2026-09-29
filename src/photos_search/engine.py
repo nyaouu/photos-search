@@ -7,6 +7,7 @@ Loads ``det_10g.onnx`` (SCRFD) and ``w600k_r50.onnx`` (ArcFace) directly with
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
 import threading
 import warnings
@@ -21,6 +22,7 @@ from photos_search.types import (
     ALIGNED_SIZE,
     EMBEDDING_DIM,
     Detection,
+    EngineProtocol,
     FloatArray,
     UInt8Array,
 )
@@ -36,6 +38,7 @@ __all__ = [
     "REC_MODEL_NAME",
     "EngineError",
     "FaceEngine",
+    "ShadowEngine",
     "available_providers",
     "compute_model_fingerprint",
     "ensure_models",
@@ -378,16 +381,47 @@ class FaceEngine:
 
     # -- inference ----------------------------------------------------------------------------
 
-    def detect(self, img: UInt8Array) -> list[Detection]:
-        """Faces in decoded coordinates, sorted by det_score descending."""
+    def detect(self, img: UInt8Array, *, min_score: float | None = None) -> list[Detection]:
+        """Faces in decoded coordinates, sorted by det_score descending.
+
+        ``min_score`` below ``det_thresh`` (shadow detection, docs/tiered/DESIGN.md §5.3 rule 3)
+        also returns faces scoring in ``[min_score, det_thresh)``. Faces scoring >= det_thresh
+        are identical (boxes, landmarks, order) to a call without ``min_score``: insightface
+        2.0 SCRFD (``insightface/model_zoo/scrfd.py``) keeps candidates by score
+        (``forward``, line 731), sorts them by score with a stable sort before NMS
+        (``_detect_candidates`` lines 830-837, ``detect`` lines 778-781, ``nms`` line 896) and
+        runs greedy NMS (lines 899-913), where a candidate is only suppressed by an earlier,
+        i.e. higher-or-equal scoring, kept box. Every extra candidate scores below det_thresh,
+        so it sorts after all the others and cannot suppress one of them; the stable sorts keep
+        the relative order of the others. ``max_num`` stays 0 (no re-ranking).
+        """
+        threshold = self._det_thresh
+        if min_score is not None and float(min_score) < threshold:
+            threshold = float(min_score)
+        size = (self._det_size, self._det_size)
+        if threshold == self._det_thresh:
+            bboxes, kpss = self._det.detect(img, input_size=size)
+        else:
+            # One inference thread uses the engine, so a temporary attribute change is safe.
+            previous = self._det.det_thresh
+            self._det.det_thresh = threshold
+            try:
+                bboxes, kpss = self._det.detect(img, input_size=size)
+            finally:
+                self._det.det_thresh = previous
+        return self._to_detections(img, bboxes, kpss, threshold)
+
+    @staticmethod
+    def _to_detections(
+        img: UInt8Array, bboxes: Any, kpss: Any, threshold: float
+    ) -> list[Detection]:
         h, w = img.shape[:2]
-        bboxes, kpss = self._det.detect(img, input_size=(self._det_size, self._det_size))
         if bboxes is None or len(bboxes) == 0:
             return []
         out: list[Detection] = []
         for i in range(bboxes.shape[0]):
             score = float(bboxes[i, 4])
-            if score < self._det_thresh:
+            if score < threshold:
                 continue
             x1 = min(max(float(bboxes[i, 0]), 0.0), float(w))
             y1 = min(max(float(bboxes[i, 1]), 0.0), float(h))
@@ -429,3 +463,67 @@ class FaceEngine:
         """Absorb CoreML compile / first-call latency (one detect + one padded embed)."""
         self.detect(np.zeros((self._det_size, self._det_size, 3), dtype=np.uint8))
         self.embed([self._pad])
+
+
+def _accepts_min_score(detect: Any) -> bool:
+    """True when ``detect`` takes a ``min_score`` keyword (or ``**kwargs``)."""
+    try:
+        params = inspect.signature(detect).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (p.name == "min_score" and p.kind is not inspect.Parameter.POSITIONAL_ONLY)
+        for p in params
+    )
+
+
+class ShadowEngine:
+    """``EngineProtocol`` wrapper whose ``detect`` also returns faces down to ``min_score``
+    (Tier 1 shadow detector, docs/tiered/DESIGN.md §5.3 rule 3).
+
+    ``detect`` calls ``inner.detect(img, min_score=...)`` when the inner engine supports the
+    keyword, else plain ``inner.detect(img)``. Everything else (``providers``,
+    ``model_fingerprint``, ``align``, ``embed`` and any other attribute such as
+    ``provider_tag``) is the inner engine's; the fingerprint is NOT changed. Not thread-safe
+    (like the inner engine).
+    """
+
+    def __init__(self, inner: FaceEngine | EngineProtocol, min_score: float) -> None:
+        self._inner = inner
+        self._min_score = float(min_score)
+        self._shadow = _accepts_min_score(inner.detect)
+
+    @property
+    def inner(self) -> FaceEngine | EngineProtocol:
+        return self._inner
+
+    @property
+    def min_score(self) -> float:
+        return self._min_score
+
+    @property
+    def providers(self) -> tuple[str, ...]:
+        return self._inner.providers
+
+    @property
+    def model_fingerprint(self) -> str:
+        return self._inner.model_fingerprint
+
+    def detect(self, img: UInt8Array) -> list[Detection]:
+        if self._shadow:
+            detect: Any = self._inner.detect
+            return detect(img, min_score=self._min_score)
+        return self._inner.detect(img)
+
+    def align(self, img: UInt8Array, kps: FloatArray) -> UInt8Array:
+        return self._inner.align(img, kps)
+
+    def embed(self, crops: Sequence[UInt8Array]) -> FloatArray:
+        return self._inner.embed(crops)
+
+    def __getattr__(self, name: str) -> Any:
+        # Only reached for attributes not defined above (e.g. provider_tag, warmup).
+        if name.startswith("__") or name in ("_inner", "_min_score", "_shadow"):
+            raise AttributeError(name)
+        return getattr(self._inner, name)

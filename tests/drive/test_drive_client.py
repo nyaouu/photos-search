@@ -31,6 +31,7 @@ from photos_search.sources.base import (
     DriveNetworkError,
     DriveRateLimitError,
     ErrorScope,
+    HostClass,
     LoadApiKeyFn,
     SecretStr,
     redact,
@@ -199,7 +200,7 @@ def test_load_api_key_unreadable_dotenv(tmp_path: Path) -> None:
             "error_403_download_quota.json",
             R.DOWNLOAD_QUOTA_EXCEEDED,
             DriveDownloadError,
-            ErrorScope.ITEM,
+            ErrorScope.RUN,  # a MEDIA hard block since ADR-042 (ADR-050)
         ),
         (
             403,
@@ -725,7 +726,9 @@ def test_download_quota_exceeded_not_retried(router: respx.MockRouter, client: D
     with pytest.raises(DriveDownloadError) as info:
         client.download_bytes(FILE_ID, expected_size=10, md5=None)
     assert info.value.reason is R.DOWNLOAD_QUOTA_EXCEEDED
-    assert route.call_count == 1 and not client.breaker.is_open
+    # ADR-042/ADR-050: a MEDIA hard block. The MEDIA breaker opens, the global one does not.
+    assert route.call_count == 1 and client.breaker_for(HostClass.MEDIA).is_open
+    assert client.breaker.global_error is None
     assert client.byte_budget.used == 0
 
 

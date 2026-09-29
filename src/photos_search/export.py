@@ -18,7 +18,9 @@ from typing import Any
 
 from photos_search.matcher import NOT_INDEXED_ERROR
 from photos_search.sources.base import (
+    DEFERRED_STATUS,
     SOURCE_REPORT_COLUMNS,
+    TIER_REPORT_COLUMNS,
     ReportSources,
     ReportSourceSummary,
     RowErrorReason,
@@ -601,6 +603,8 @@ def _source_summary(s: ReportSourceSummary) -> dict[str, Any]:
         "n_images": s.n_images,
         "skipped": {k: int(s.skipped[k]) for k in sorted(s.skipped)},
         "errors": list(s.errors),
+        "tiers": {k: int(s.tiers[k]) for k in sorted(s.tiers)},
+        "complete_analysis": {"analysed": int(s.n_analysed), "listed": int(s.n_images)},
     }
 
 
@@ -619,11 +623,25 @@ def _source_row(result: ImageResult, sources: ReportSources) -> dict[str, Any]:
         )
     if info is not None and info.error is not None:
         row["error"] = info.error
+    if info is not None and info.status is not None:
+        row["status"] = info.status  # "deferred" (Drive rows only, ADR-041)
     row["source_kind"] = str(SourceKind.LOCAL if info is None else info.source_kind)
     row["source_id"] = sid if info is None else info.source_id
     row["web_link"] = "" if info is None else info.web_link
     row["error_reason"] = str(reason)
+    row["analysis_tier"] = "" if info is None else info.analysis_tier
+    row["deferred_reason"] = "" if info is None else info.deferred_reason
     return row
+
+
+def _row_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Summary of a report with a Drive source: every ``MatchStatus`` plus ``deferred``."""
+    out = {str(st): 0 for st in MatchStatus}
+    out[DEFERRED_STATUS] = 0
+    for row in rows:
+        out[str(row["status"])] = out.get(str(row["status"]), 0) + 1
+    out["total"] = len(rows)
+    return out
 
 
 def _kind_rank(result: ImageResult, sources: ReportSources) -> int:
@@ -687,7 +705,7 @@ def _write_source_reports(
 ) -> tuple[Path, Path]:
     ordered = sorted(results, key=lambda r: (r.rel_path, _kind_rank(r, sources), str(r.abs_path)))
     rows = [_source_row(r, sources) for r in ordered]
-    columns = (*REPORT_COLUMNS, *SOURCE_REPORT_COLUMNS)
+    columns = (*REPORT_COLUMNS, *SOURCE_REPORT_COLUMNS, *TIER_REPORT_COLUMNS)
 
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
@@ -699,7 +717,7 @@ def _write_source_reports(
         "version": REPORT_VERSION,
         "model_fingerprint": model_fingerprint,
         "settings": dict(settings_summary),
-        "summary": _summary(ordered),
+        "summary": _row_summary(rows),
         "sources": [_source_summary(s) for s in sources.summaries],
         "results": rows,
     }

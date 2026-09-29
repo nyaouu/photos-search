@@ -12,16 +12,18 @@ from __future__ import annotations
 import dataclasses
 import logging
 import threading
+import time
 import uuid
 from collections import deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
-from photos_search.imageio import is_image_file
+from photos_search.imageio import is_image_file, probe_image_size
 from photos_search.sources.base import (
+    CLASS_BREAKER_REASONS,
     DRIVE_EXPORT_DIR,
     FOLDER_MIME,
     INCOMPLETE_SKIP_REASONS,
@@ -44,14 +46,17 @@ from photos_search.sources.base import (
     LinkKind,
     ListingError,
     ListingResult,
+    RequestPurpose,
     SkippedItem,
     SkipReason,
     SourceItem,
     SourceKind,
+    ThumbHint,
     is_valid_drive_id,
     redact,
 )
 from photos_search.sources.drive_names import assign_names, collision_key
+from photos_search.sources.spool import Spool
 from photos_search.types import ImageRecord
 
 __all__ = ["DriveSource", "resolve_link"]
@@ -62,6 +67,36 @@ UNEXPECTED_REASON: Final = "unexpected"
 """``FetchError.reason`` for a non-Drive exception raised while fetching (§19.1)."""
 MSG_GOOGLE_NATIVE_ROOT: Final = "this link points to a Google Docs file, not an image or folder"
 MSG_SHORTCUT_ROOT: Final = "this link is a shortcut that does not point to a usable file or folder"
+THUMB_TOO_SMALL_FRACTION: Final = 0.8
+"""A thumbnail whose long side is below this fraction of ``min(requested, original)`` is refused
+before caching (review finding CR-5): Google served a smaller image than asked for."""
+MSG_THUMB_TOO_SMALL: Final = (
+    "the Google Drive thumbnail is smaller than requested (thumb_too_small)"
+)
+MSG_THUMB_ORIENTATION: Final = (
+    "the Google Drive thumbnail's orientation disagrees with the image metadata "
+    "(orientation_mismatch)"
+)
+SQUARE_TOLERANCE: Final = 1.05
+"""Images whose aspect ratio is within this factor of 1 have no orientation to compare."""
+
+
+def orientation_mismatch(
+    thumb_size: tuple[int, int], item: DriveItem, *, apply_rotation: bool = True
+) -> bool:
+    """True when the thumbnail is landscape and the (rotated) original portrait, or the other
+    way round. Near-square images and unknown sizes never mismatch. With
+    ``apply_rotation=False`` (``thumb_orientation == "metadata"``: the thumbnail is expected
+    raw and rotated later) the raw metadata size is compared."""
+    w, h = thumb_size
+    if not item.dims_known or w <= 0 or h <= 0:
+        return False
+    ow, oh = item.width or 0, item.height or 0
+    if apply_rotation and (item.rotation or 0) % 2 == 1:
+        ow, oh = oh, ow
+    if max(w, h) / min(w, h) < SQUARE_TOLERANCE or max(ow, oh) / min(ow, oh) < SQUARE_TOLERANCE:
+        return False
+    return (w > h) != (ow > oh)
 
 
 def _rescope(error: DriveError, scope: ErrorScope) -> DriveError:
@@ -247,6 +282,9 @@ class DriveSource:
         self._listing: ListingResult | None = None
         self._started = False
         self._fatal: DriveError | None = None
+        self._spool: Spool | None = None
+        self._listed_at = time.monotonic()
+        self._thumb_refreshes = 0
 
     # -- properties --------------------------------------------------------------------------
 
@@ -278,7 +316,33 @@ class DriveSource:
 
     @property
     def fetch(self) -> FetchFn:
+        """Full-resolution fetch (Tier 2): through the spool when one is attached (T4)."""
         return self._fetch
+
+    @property
+    def fetch_thumbnail(self) -> FetchFn:
+        """Tier 1 fetch: the item's ``thumbnailLink`` at ``thumb_size`` (DESIGN §5.2)."""
+        return self._fetch_thumb
+
+    def attach_spool(self, spool: Spool | None) -> None:
+        """Share the command's download-once spool (all roots use the same one)."""
+        self._spool = spool
+
+    @property
+    def spool(self) -> Spool | None:
+        return self._spool
+
+    @property
+    def thumb_refreshes(self) -> int:
+        """T8 ``files.get`` refreshes of expired thumbnail links in this run."""
+        with self._lock:
+            return self._thumb_refreshes
+
+    def take_failures(self, source_ids: Sequence[str]) -> dict[str, FetchError]:
+        """Remove and return this run's fetch failures of ``source_ids`` (the tiered pass reads
+        each tier's failures once, so a Tier 1 failure never shadows a later Tier 2 result)."""
+        with self._lock:
+            return {sid: self._failures.pop(sid) for sid in source_ids if sid in self._failures}
 
     @property
     def fetch_failures(self) -> Mapping[str, FetchError]:
@@ -316,6 +380,7 @@ class DriveSource:
             raise
         finally:
             self._listing = st.build(self._settings)
+            self._listed_at = time.monotonic()
 
     def _note_fatal(self, error: DriveError) -> None:
         first = error.first if isinstance(error, DriveCircuitOpen) else error
@@ -356,23 +421,72 @@ class DriveSource:
         visited: set[str] = {root_id}
         seen_files: set[str] = set()
         limit = self._settings.max_files
+        batch_size = max(1, self._settings.list_batch_folders)
         while queue:
             self._check_cancel()
             if limit > 0 and st.n_images >= limit:
                 self._max_files(st, queue[0].folder_id, queue[0].drive_path)
                 raise _Stop
-            folder = queue.popleft()
-            children = self._list_folder(st, folder)
-            children.sort(key=lambda m: (collision_key(m.name), m.id))
-            entries: list[_Entry] = []
-            for meta in children:
+            # ADR-043: several sibling folders from the front of the BFS queue in one OR'ed
+            # query; they are then processed one by one in queue order, so the traversal order,
+            # names and limits are exactly those of one-folder-at-a-time listing.
+            batch = [queue.popleft() for _ in range(min(batch_size, len(queue)))]
+            listed = self._list_batch(st, batch) if len(batch) > 1 else None
+            for i, folder in enumerate(batch):
                 self._check_cancel()
+                if i and limit > 0 and st.n_images >= limit:
+                    self._max_files(st, folder.folder_id, folder.drive_path)
+                    raise _Stop
+                if listed is not None:
+                    children = listed[folder.folder_id]
+                else:
+                    children = self._list_folder(st, folder)
+                children.sort(key=lambda m: (collision_key(m.name), m.id))
+                entries: list[_Entry] = []
+                for meta in children:
+                    self._check_cancel()
+                    if st.stopped_by is not None:
+                        break
+                    self._classify(st, folder, meta, entries, visited, seen_files)
+                yield from self._emit(st, folder, entries, queue, visited)
                 if st.stopped_by is not None:
-                    break
-                self._classify(st, folder, meta, entries, visited, seen_files)
-            yield from self._emit(st, folder, entries, queue, visited)
-            if st.stopped_by is not None:
-                raise _Stop
+                    raise _Stop
+
+    def _list_batch(
+        self, st: _Listing, batch: list[_Folder]
+    ) -> dict[str, list[DriveFileMeta]] | None:
+        """One OR'ed-parents listing of ``batch`` (ADR-043), attributed by ``parents``. None
+        (nothing recorded) when the client cannot do it, a request fails, or any file lacks a
+        parent in the batch: the caller then lists those folders one at a time."""
+        multi = getattr(self._client, "list_children_multi", None)
+        if multi is None:
+            return None
+        ids = [f.folder_id for f in batch]
+        rks = {f.folder_id: f.resource_key for f in batch if f.resource_key}
+        children: dict[str, list[DriveFileMeta]] = {fid: [] for fid in ids}
+        n_entries = 0
+        incomplete = False
+        try:
+            for page in multi(ids, resource_keys=rks or None):
+                n_entries += len(page.files)
+                incomplete = incomplete or page.incomplete_search
+                for meta in page.files:
+                    owners = [p for p in meta.parents if p in children]
+                    if not owners:
+                        _log.debug("OR'ed-parents listing without usable parents; one by one")
+                        return None
+                    for parent in owners:
+                        children[parent].append(meta)
+        except DriveCancelled:
+            raise
+        except DriveError as exc:
+            _log.debug(redact(f"OR'ed-parents listing failed ({exc.reason}); one by one"))
+            return None
+        st.n_folders += len(batch)
+        st.n_entries += n_entries
+        if incomplete:
+            st.incomplete_search = True
+        return children
 
     def _list_folder(self, st: _Listing, folder: _Folder) -> list[DriveFileMeta]:
         st.n_folders += 1
@@ -621,6 +735,10 @@ class DriveSource:
                 web_link=meta.web_view_link or "",
                 shortcut_id=entry.shortcut_id,
                 skip_reason=entry.skip_reason,
+                width=meta.width,
+                height=meta.height,
+                rotation=meta.rotation,
+                thumbnail_link=None if meta.has_thumbnail is False else meta.thumbnail_link,
             )
             if entry.skip_reason is not None:
                 self._skips[item.source_id] = item
@@ -638,11 +756,33 @@ class DriveSource:
             self._failures[source_id] = error
         return error
 
-    def _fetch(self, record: ImageRecord) -> FetchedBlob:
-        """The pipeline ``FetchFn`` (§4.7, §19.1): EVERY exception from the client becomes a
-        ``FetchError``, so a Drive failure can never become a ``PipelineError``.
+    def _as_fetch_error(self, exc: BaseException) -> FetchError:
+        """Map any exception of a content fetch to a ``FetchError`` (§19.1).
         ``DriveCircuitOpen``, cancellation, and RUN-scope errors other than the one that opened
-        the breaker are suppressed (DEBUG): the opening error is logged exactly once."""
+        a breaker are suppressed (DEBUG): the opening error is logged exactly once."""
+        if isinstance(exc, DriveCircuitOpen):
+            self._note_fatal(exc)
+            return FetchError(exc.reason, f"not downloaded: {exc.message}", suppressed=True)
+        if isinstance(exc, DriveCancelled):
+            return FetchError(exc.reason, exc.message, suppressed=True)
+        if isinstance(exc, DriveError):
+            suppressed = False
+            if exc.scope is ErrorScope.RUN:
+                self._note_fatal(exc)
+                breaker = self._client.breaker
+                # Our client trips the right (global or class) breaker before raising, so the
+                # opener is the thread that holds the exact error object the breaker reports;
+                # trip() covers other clients, for global reasons only (ADR-042).
+                suppressed = not (
+                    breaker.error is exc
+                    or (exc.reason not in CLASS_BREAKER_REASONS and breaker.trip(exc))
+                )
+            return FetchError(exc.reason, exc.message, suppressed=suppressed)
+        detail = redact(str(exc))[:200]
+        message = f"unexpected error while downloading ({type(exc).__name__})"
+        return FetchError(UNEXPECTED_REASON, f"{message}: {detail}" if detail else message)
+
+    def _item_for(self, record: ImageRecord) -> DriveItem:
         source_id = str(record.path)
         item = self._items.get(source_id)
         if item is None:
@@ -650,42 +790,160 @@ class DriveSource:
                 source_id,
                 FetchError(DriveErrorReason.BAD_REQUEST, "not part of this Google Drive listing"),
             )
+        return item
+
+    def _fetch(self, record: ImageRecord) -> FetchedBlob:
+        """The pipeline ``FetchFn`` for full-resolution analysis (§4.7, §19.1): EVERY exception
+        from the client becomes a ``FetchError``, so a Drive failure can never become a
+        ``PipelineError``. With a spool attached the original is downloaded once into the spool
+        (T4) and read from there; the export then reuses it."""
+        item = self._item_for(record)
         try:
-            return self._client.download_bytes(
-                item.file_id,
-                expected_size=item.expected_size,
-                md5=item.md5,
-                resource_keys=item.resource_keys,
-            )
-        except DriveCircuitOpen as exc:
-            self._note_fatal(exc)
-            error = FetchError(exc.reason, f"not downloaded: {exc.message}", suppressed=True)
-        except DriveCancelled as exc:
-            error = FetchError(exc.reason, exc.message, suppressed=True)
-        except DriveError as exc:
-            suppressed = False
-            if exc.scope is ErrorScope.RUN:
-                self._note_fatal(exc)
-                breaker = self._client.breaker
-                # Our client trips before raising, so the opener is the thread that holds the
-                # exact error object stored in the breaker; trip() covers other clients.
-                suppressed = not (breaker.trip(exc) or breaker.error is exc)
-            error = FetchError(exc.reason, exc.message, suppressed=suppressed)
-        except Exception as exc:
-            detail = redact(str(exc))[:200]
-            message = f"unexpected error while downloading ({type(exc).__name__})"
-            error = FetchError(UNEXPECTED_REASON, f"{message}: {detail}" if detail else message)
-        raise self._record_failure(source_id, error) from None
+            spool = self._spool
+            if (
+                spool is not None
+                and not spool.has(item.file_id, item.version_key)
+                and not spool.room_for(item.size)
+            ):
+                spool = None  # over the spool budget: in memory only (export downloads again)
+            if spool is None:
+                return self._client.download_bytes(
+                    item.file_id,
+                    expected_size=item.expected_size,
+                    md5=item.md5,
+                    resource_keys=item.resource_keys,
+                )
+            vk = item.version_key
+            if not spool.has(item.file_id, vk):
+
+                def download(dest: Path) -> int:
+                    return self._client.download_to(
+                        item.file_id,
+                        dest,
+                        expected_size=item.expected_size,
+                        md5=item.md5,
+                        resource_keys=item.resource_keys,
+                        purpose=RequestPurpose.MEDIA_ANALYSIS,
+                    )
+
+                spool.fetch_into(item.file_id, vk, download)
+            budget = getattr(self._client, "byte_budget", None)
+            reservation = budget.reserve(max(1, item.size), self._cancel) if budget else None
+            try:
+                data = spool.read_bytes(item.file_id)
+            except BaseException:
+                if reservation is not None:
+                    reservation.release()
+                raise
+            return FetchedBlob(data, None if reservation is None else reservation.release)
+        except BaseException as exc:
+            if not isinstance(exc, Exception):
+                raise
+            error = self._as_fetch_error(exc)
+        raise self._record_failure(str(record.path), error) from None
+
+    def _thumb_hint(self, item: DriveItem) -> ThumbHint:
+        s = self._settings
+        return ThumbHint(
+            orig_width=item.width or 0,
+            orig_height=item.height or 0,
+            rotation=item.rotation or 0,
+            requested_px=s.thumb_size,
+            orientation=s.thumb_orientation,
+        )
+
+    def _fetch_thumb(self, record: ImageRecord) -> FetchedBlob:
+        """Tier 1 ``FetchFn``: the thumbnail (never the API key), with the too-small guard
+        (CR-5) and the T8 refresh of an expired link. Failures are ``FetchError``s."""
+        item = self._item_for(record)
+        try:
+            link = item.thumbnail_link
+            if link is None:
+                raise DriveError(DriveErrorReason.THUMBNAIL_UNAVAILABLE)
+            hint = self._thumb_hint(item)
+            fetch_thumbnail = getattr(self._client, "fetch_thumbnail")  # noqa: B009
+            validate = self._thumb_validator(item, hint)
+            try:
+                blob = fetch_thumbnail(link, hint=hint, validate=validate)
+            except DriveCircuitOpen:
+                raise  # a blocked THUMB class: never spend an API refresh on it
+            except DriveError as exc:
+                if (
+                    exc.reason is not DriveErrorReason.THUMBNAIL_UNAVAILABLE
+                    or time.monotonic() - self._listed_at < self._settings.thumb_refresh_after_s
+                ):
+                    raise
+                # T8: the listing is old, so the link may have expired: refresh it once.
+                with self._lock:
+                    self._thumb_refreshes += 1
+                meta = self._client.get_metadata(
+                    item.file_id, resource_keys=item.resource_keys, purpose=RequestPurpose.REFRESH
+                )
+                if meta.thumbnail_link is None or meta.has_thumbnail is False:
+                    raise
+                item = dataclasses.replace(item, thumbnail_link=meta.thumbnail_link)
+                with self._lock:
+                    self._items[item.source_id] = item
+                blob = fetch_thumbnail(meta.thumbnail_link, hint=hint, validate=validate)
+            return blob
+        except BaseException as exc:
+            if not isinstance(exc, Exception):
+                raise
+            error = self._as_fetch_error(exc)
+        raise self._record_failure(str(record.path), error) from None
+
+    def _thumb_validator(self, item: DriveItem, hint: ThumbHint) -> Callable[[bytes], None]:
+        """Refuse (before caching, inside the client so the THUMB failure breaker counts it) a
+        thumbnail much smaller than asked for (CR-5) or whose orientation disagrees with the
+        metadata (quality review finding 5)."""
+        check_orientation = self._settings.escalate_orientation_mismatch
+
+        def validate(data: bytes) -> None:
+            size = probe_image_size(data)
+            if size is None:
+                raise DriveError(DriveErrorReason.BAD_THUMBNAIL)
+            long_side = max(size)
+            expected = min(hint.requested_px or long_side, item.orig_long or long_side)
+            if long_side < THUMB_TOO_SMALL_FRACTION * expected:
+                raise DriveError(DriveErrorReason.BAD_THUMBNAIL, MSG_THUMB_TOO_SMALL)
+            raw_expected = hint.orientation == "metadata"
+            if check_orientation and orientation_mismatch(
+                size, item, apply_rotation=not raw_expected
+            ):
+                err = DriveError(DriveErrorReason.BAD_THUMBNAIL, MSG_THUMB_ORIENTATION)
+                # A metadata/thumbnail disagreement says nothing about the host's health: it
+                # escalates this file but never counts toward the THUMB failure breaker.
+                err.thumb_failure = False  # type: ignore[attr-defined]
+                raise err
+
+        return validate
+
+    def has_local(self, item: DriveItem) -> bool:
+        """True when ``download_to`` can serve ``item`` from the spool (no network)."""
+        spool = self._spool
+        return spool is not None and spool.has(item.file_id, item.version_key)
 
     def download_to(self, item: DriveItem, dest: Path) -> int:
-        """``DriveDownloader`` for exports: stream ``item`` into ``dest`` (created with
+        """``DriveDownloader`` for exports: copy ``item`` from the spool when it was downloaded
+        for analysis in this run (no request, T4), else stream it into ``dest`` (created with
         ``O_EXCL | O_NOFOLLOW``), verified and fsynced. Raises ``DriveError``."""
         if item.skip_reason is SkipReason.CANNOT_DOWNLOAD:
             raise DriveDownloadError(DriveErrorReason.DOWNLOAD_DISABLED)
+        spool = self._spool
+        if spool is not None and spool.has(item.file_id, item.version_key):
+            try:
+                return spool.copy_to(item.file_id, item.version_key, dest)
+            except FileExistsError:
+                raise
+            except OSError as exc:
+                _log.info(
+                    redact(f"spooled copy unusable ({type(exc).__name__}); downloading again")
+                )
         return self._client.download_to(
             item.file_id,
             dest,
             expected_size=item.expected_size,
             md5=item.md5,
             resource_keys=item.resource_keys,
+            purpose=RequestPurpose.MEDIA_EXPORT,
         )

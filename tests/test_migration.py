@@ -220,7 +220,7 @@ def old_db(db_path: Path, root: Path) -> tuple[list[ImageRecord], ImageRecord]:
 
 def test_constants() -> None:
     assert SCHEMA_VERSION == 1
-    assert SCHEMA_REVISION == 1
+    assert SCHEMA_REVISION == 2  # revision 2: drive_items image columns (tiered)
 
 
 @pytest.mark.parametrize("create", [True, False])
@@ -240,7 +240,7 @@ def test_old_cache_is_migrated_and_stays_fresh(
         loaded = idx.load_refs([ref])[0]
         assert loaded is not None and loaded.quality_ok
         assert idx.get_meta("schema_version") == "1"
-        assert idx.get_meta("schema_revision") == "1"
+        assert idx.get_meta("schema_revision") == str(SCHEMA_REVISION)
         assert idx.get_meta("created_at") == "2026-01-01T00:00:00+00:00"
         stats = idx.stats()
         assert (stats.n_images, stats.n_faces, stats.n_errors, stats.n_refs) == (4, 3, 1, 1)
@@ -272,7 +272,7 @@ def test_migration_is_idempotent(
             assert idx.split_fresh(records)[1] == []
     assert schema_sql(db_path) == first
     assert columns(db_path, "images").count("version_key") == 1
-    assert raw_meta(db_path, "schema_revision") == "1"
+    assert raw_meta(db_path, "schema_revision") == str(SCHEMA_REVISION)
 
 
 def test_new_db_has_same_schema_as_migrated_db(
@@ -282,12 +282,12 @@ def test_new_db_has_same_schema_as_migrated_db(
     new = tmp_path / "new.sqlite3"
     FaceIndex(new, FP).close()
     assert schema_sql(new) == schema_sql(db_path)
-    assert raw_meta(new, "schema_revision") == "1"
+    assert raw_meta(new, "schema_revision") == str(SCHEMA_REVISION)
 
 
 def test_memory_db_is_migrated() -> None:
     with FaceIndex(Path(":memory:"), FP) as idx:
-        assert idx.get_meta("schema_revision") == "1"
+        assert idx.get_meta("schema_revision") == str(SCHEMA_REVISION)
         r = ImageRecord(Path("drive:abcdefghij"), "drive/x/a.jpg", 5, 0, "md5:00")
         idx.put_many([ImageFaces(r, (), 10, 10)])
         assert idx.split_fresh([r]) == ([r], [])
@@ -317,7 +317,7 @@ def test_concurrent_openers_serialize(
     assert errors == []
     assert fresh_counts == [4, 4, 4, 4]
     assert columns(db_path, "images").count("version_key") == 1
-    assert raw_meta(db_path, "schema_revision") == "1"
+    assert raw_meta(db_path, "schema_revision") == str(SCHEMA_REVISION)
     assert_db_consistent(db_path)
 
 
@@ -369,7 +369,7 @@ def test_failed_migration_rolls_back(
     monkeypatch.undo()
     with FaceIndex(db_path, FP, create=False) as idx:  # a later open migrates normally
         assert idx.split_fresh(records)[1] == []
-        assert idx.get_meta("schema_revision") == "1"
+        assert idx.get_meta("schema_revision") == str(SCHEMA_REVISION)
 
 
 def test_old_reader_still_reads_and_writes_a_migrated_cache(
@@ -633,7 +633,7 @@ def test_clear_removes_drive_tables(db_path: Path) -> None:
         assert idx.load_drive_root(R1) is None
         assert idx.load_drive_items(R1) == []
         assert idx.stats().n_images == 0
-        assert idx.get_meta("schema_revision") == "1"
+        assert idx.get_meta("schema_revision") == str(SCHEMA_REVISION)
     conn = sqlite3.connect(db_path)
     try:
         for t in ("drive_items", "drive_roots"):
