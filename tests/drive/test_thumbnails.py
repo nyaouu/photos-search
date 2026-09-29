@@ -631,3 +631,19 @@ def test_canary_link_never_appears_in_errors_or_reprs(
         assert canary not in text and "googleusercontent" not in text
     assert all(canary not in repr(e) for e in client.ledger.entries())
     del tmp_path
+
+
+def test_orientation_mismatches_never_open_the_thumb_failure_breaker(
+    router: respx.MockRouter,
+) -> None:
+    """Final review finding 1: a metadata/thumbnail disagreement escalates that file but must
+    not count toward the THUMB failure breaker (it says nothing about the host's health)."""
+    fake = fake_with(n=8, rotation=1)  # raw thumbnails of a quarter-turn original: mismatch
+    src, client = source(router, fake, settings())
+    fake.clear()
+    for i in range(8):
+        with pytest.raises(FetchError) as info:
+            src.fetch_thumbnail(rec(src, i))
+        assert info.value.reason == "bad_thumbnail"
+    assert not client.breaker_for(HostClass.THUMB).is_open
+    assert fake.counts()["thumb"] == 8

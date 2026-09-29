@@ -545,7 +545,11 @@ def redact(text: str, secrets: Iterable[SecretStr | str] = ()) -> str:
     return _KEY_HEADER_RE.sub(lambda m: m.group(1) + REDACTED, text)
 
 
-_THUMB_URL_RE = re.compile(r"https?://[A-Za-z0-9.-]*googleusercontent\.com(?:[/?#][^\s\"'<>]*)?")
+_THUMB_URL_RE = re.compile(
+    r"https?://[A-Za-z0-9.-]*googleusercontent\.com(?:[/?#][^\s\"'<>]*)?"
+    r"|[A-Za-z0-9.-]*googleusercontent\.com[/?#][^\s\"'<>]*",
+    re.IGNORECASE,
+)
 
 
 def redact_urls(text: str) -> str:

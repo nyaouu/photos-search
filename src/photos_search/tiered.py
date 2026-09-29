@@ -236,6 +236,11 @@ def pending_escalations(
     fm = index.load_face_matrix(records)
     load_rolls = getattr(index, "load_face_rolls", None)
     rolls = load_rolls(records) if load_rolls is not None else None
+    if rolls is not None and len(rolls) != fm.embeddings.shape[0]:
+        # Another process changed these rows between the two reads: skip the roll rule this
+        # time rather than fail (the next run re-evaluates).
+        logger.warning("face rows changed while reading; the rotated-face rule is skipped")
+        rolls = None
     return escalations(
         thumb_items,
         fm,

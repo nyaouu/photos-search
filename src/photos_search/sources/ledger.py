@@ -240,7 +240,13 @@ class RequestLedger:
         else:
             if not stat.S_ISREG(st.st_mode):
                 raise OSError(f"refusing to write the request ledger: {path} is not a file")
-        conn = sqlite3.connect(str(path), isolation_level=None)
+        old_umask = os.umask(0o077)  # the -journal file too
+        try:
+            conn = sqlite3.connect(
+                f"{path.absolute().as_uri()}?nofollow=1", uri=True, isolation_level=None
+            )
+        finally:
+            os.umask(old_umask)
         try:
             conn.execute("PRAGMA busy_timeout = 5000")
             for stmt in _DDL:

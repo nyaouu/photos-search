@@ -915,7 +915,7 @@ class DriveClient:
             try:
                 validate(data)  # e.g. too small / orientation (raises BAD_THUMBNAIL)
             except DriveError as exc:
-                if exc.reason is R.BAD_THUMBNAIL:
+                if exc.reason is R.BAD_THUMBNAIL and getattr(exc, "thumb_failure", True):
                     ctl.note_item(
                         failed=True,
                         error=make_error(
@@ -1124,7 +1124,9 @@ class DriveClient:
         refused ``/sorry/`` hop, which ``_hop`` already recorded)."""
         ctl = self._ctl[call.host]
         if status == 0 and outcome in _NOT_SENT:
-            ctl.finish(admission, ok=outcome != "automated_traffic")
+            # Nothing reached Google: a probe proves nothing (never resets its breaker).
+            ok = outcome != "automated_traffic" and not admission.probe
+            ctl.finish(admission, ok=ok)
             return
         healthy = outcome == "ok" or (
             200 <= status < 500 and status != 429 and outcome not in _UNHEALTHY

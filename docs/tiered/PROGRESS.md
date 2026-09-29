@@ -156,3 +156,20 @@ Branch `feat/drive-tiered`, created from `feat/drive-source` at `6836c34`. Spec:
   than 1200 px.
 - Docs: README "Google Drive" paragraph + `drive stats` row; `docs/tiered/USAGE.md` (docs-writer
   role, written by the orchestrator).
+
+## Final reviews (before Phase 7)
+
+- security-reviewer: **SHIP** (3 minor, 1 info). History audit: only fake keys and synthetic ids.
+  Fixed: the ledger connection uses `nofollow` with umask 077, and `redact_urls` is
+  case-insensitive and also catches scheme-less thumbnail links.
+- code-reviewer: **SHIP WITH FIXES** (2 major conditional, 3 minor). All earlier fixes verified.
+  Fixed:
+  - orientation mismatches no longer count toward the THUMB failure breaker
+  - a roll/face count race skips the rule instead of crashing
+  - a probe that was never sent does not reset its breaker
+  Run-level items for Phase 7:
+  - confirm the thumbnail orientation on EXIF-rotated real files before the full run, and use
+    `escalate_no_face = true` for the first real run unless that is confirmed
+  - size `spool_mb` above the expected matches × 16 MB
+- **Gates:** ruff ✔, pyright 0 ✔, **1623 passed / 3 skipped**, coverage 94%, doctor exit 0 (no
+  network), local run byte-identical.

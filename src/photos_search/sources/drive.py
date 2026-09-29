@@ -910,7 +910,11 @@ class DriveSource:
             if check_orientation and orientation_mismatch(
                 size, item, apply_rotation=not raw_expected
             ):
-                raise DriveError(DriveErrorReason.BAD_THUMBNAIL, MSG_THUMB_ORIENTATION)
+                err = DriveError(DriveErrorReason.BAD_THUMBNAIL, MSG_THUMB_ORIENTATION)
+                # A metadata/thumbnail disagreement says nothing about the host's health: it
+                # escalates this file but never counts toward the THUMB failure breaker.
+                err.thumb_failure = False  # type: ignore[attr-defined]
+                raise err
 
         return validate
 
