@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -81,14 +81,18 @@ SQUARE_TOLERANCE: Final = 1.05
 """Images whose aspect ratio is within this factor of 1 have no orientation to compare."""
 
 
-def orientation_mismatch(thumb_size: tuple[int, int], item: DriveItem) -> bool:
+def orientation_mismatch(
+    thumb_size: tuple[int, int], item: DriveItem, *, apply_rotation: bool = True
+) -> bool:
     """True when the thumbnail is landscape and the (rotated) original portrait, or the other
-    way round. Near-square images and unknown sizes never mismatch."""
+    way round. Near-square images and unknown sizes never mismatch. With
+    ``apply_rotation=False`` (``thumb_orientation == "metadata"``: the thumbnail is expected
+    raw and rotated later) the raw metadata size is compared."""
     w, h = thumb_size
     if not item.dims_known or w <= 0 or h <= 0:
         return False
     ow, oh = item.width or 0, item.height or 0
-    if (item.rotation or 0) % 2 == 1:
+    if apply_rotation and (item.rotation or 0) % 2 == 1:
         ow, oh = oh, ow
     if max(w, h) / min(w, h) < SQUARE_TOLERANCE or max(ow, oh) / min(ow, oh) < SQUARE_TOLERANCE:
         return False
@@ -796,6 +800,12 @@ class DriveSource:
         item = self._item_for(record)
         try:
             spool = self._spool
+            if (
+                spool is not None
+                and not spool.has(item.file_id, item.version_key)
+                and not spool.room_for(item.size)
+            ):
+                spool = None  # over the spool budget: in memory only (export downloads again)
             if spool is None:
                 return self._client.download_bytes(
                     item.file_id,
@@ -852,8 +862,11 @@ class DriveSource:
                 raise DriveError(DriveErrorReason.THUMBNAIL_UNAVAILABLE)
             hint = self._thumb_hint(item)
             fetch_thumbnail = getattr(self._client, "fetch_thumbnail")  # noqa: B009
+            validate = self._thumb_validator(item, hint)
             try:
-                blob = fetch_thumbnail(link, hint=hint)
+                blob = fetch_thumbnail(link, hint=hint, validate=validate)
+            except DriveCircuitOpen:
+                raise  # a blocked THUMB class: never spend an API refresh on it
             except DriveError as exc:
                 if (
                     exc.reason is not DriveErrorReason.THUMBNAIL_UNAVAILABLE
@@ -871,8 +884,7 @@ class DriveSource:
                 item = dataclasses.replace(item, thumbnail_link=meta.thumbnail_link)
                 with self._lock:
                     self._items[item.source_id] = item
-                blob = fetch_thumbnail(meta.thumbnail_link, hint=hint)
-            self._check_thumb_size(blob, item, hint, self._settings.escalate_orientation_mismatch)
+                blob = fetch_thumbnail(meta.thumbnail_link, hint=hint, validate=validate)
             return blob
         except BaseException as exc:
             if not isinstance(exc, Exception):
@@ -880,24 +892,27 @@ class DriveSource:
             error = self._as_fetch_error(exc)
         raise self._record_failure(str(record.path), error) from None
 
-    @staticmethod
-    def _check_thumb_size(
-        blob: FetchedBlob, item: DriveItem, hint: ThumbHint, check_orientation: bool
-    ) -> None:
-        """Refuse (before caching) a thumbnail that is much smaller than asked for (CR-5) or
-        whose orientation disagrees with the metadata (quality review finding 5)."""
-        size = probe_image_size(blob.data)
-        if size is None:
-            blob.close()
-            raise DriveError(DriveErrorReason.BAD_THUMBNAIL)
-        long_side = max(size)
-        expected = min(hint.requested_px or long_side, item.orig_long or long_side)
-        if long_side < THUMB_TOO_SMALL_FRACTION * expected:
-            blob.close()
-            raise DriveError(DriveErrorReason.BAD_THUMBNAIL, MSG_THUMB_TOO_SMALL)
-        if check_orientation and orientation_mismatch(size, item):
-            blob.close()
-            raise DriveError(DriveErrorReason.BAD_THUMBNAIL, MSG_THUMB_ORIENTATION)
+    def _thumb_validator(self, item: DriveItem, hint: ThumbHint) -> Callable[[bytes], None]:
+        """Refuse (before caching, inside the client so the THUMB failure breaker counts it) a
+        thumbnail much smaller than asked for (CR-5) or whose orientation disagrees with the
+        metadata (quality review finding 5)."""
+        check_orientation = self._settings.escalate_orientation_mismatch
+
+        def validate(data: bytes) -> None:
+            size = probe_image_size(data)
+            if size is None:
+                raise DriveError(DriveErrorReason.BAD_THUMBNAIL)
+            long_side = max(size)
+            expected = min(hint.requested_px or long_side, item.orig_long or long_side)
+            if long_side < THUMB_TOO_SMALL_FRACTION * expected:
+                raise DriveError(DriveErrorReason.BAD_THUMBNAIL, MSG_THUMB_TOO_SMALL)
+            raw_expected = hint.orientation == "metadata"
+            if check_orientation and orientation_mismatch(
+                size, item, apply_rotation=not raw_expected
+            ):
+                raise DriveError(DriveErrorReason.BAD_THUMBNAIL, MSG_THUMB_ORIENTATION)
+
+        return validate
 
     def has_local(self, item: DriveItem) -> bool:
         """True when ``download_to`` can serve ``item`` from the spool (no network)."""

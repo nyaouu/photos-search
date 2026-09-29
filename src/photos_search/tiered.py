@@ -579,6 +579,9 @@ def _settle_chunk(ctx: _Ctx, chunk: Sequence[str], failed: Mapping[str, FetchErr
     spool = ctx.spool
     if spool is None:
         return
+    for sid in chunk:
+        if sid in failed:
+            spool.discard(ctx.items[sid].file_id)
     done = [sid for sid in chunk if sid not in failed]
     if not done:
         return

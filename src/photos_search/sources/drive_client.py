@@ -129,6 +129,9 @@ MAX_JSON_BYTES = 32 * 1024 * 1024
 Read at call time (tests lower it)."""
 MAX_ERROR_BODY_BYTES: Final = 64 * 1024
 RETRY_STATUSES: Final[frozenset[int]] = frozenset({500, 502, 503, 504})
+_NOT_SENT: Final = frozenset({"request_budget", "automated_traffic", "cancelled"})
+"""Outcomes with status 0 whose final request was never sent (or already recorded as a hop).
+A cancel during the wait for a response is also not a completed request."""
 _UNHEALTHY: Final = frozenset(
     {"automated_traffic", "download_quota_exceeded", "rate_limited", "network", "timeout"}
 )
@@ -637,9 +640,12 @@ class DriveClient:
                 wait=self._wait,
                 max_pause_s=settings.max_backoff_s,
                 on_event=self._ledger.event,
+                global_breaker=None,
             )
             for h in HostClass
         }
+        for ctl in self._ctl.values():
+            ctl._global = self._breaker
         self._closed = False
 
     def _pacing(self, host: HostClass) -> PacingConfig:
@@ -848,7 +854,13 @@ class DriveClient:
             raise
         return n
 
-    def fetch_thumbnail(self, link: CapabilityUrl, *, hint: ThumbHint) -> FetchedBlob:
+    def fetch_thumbnail(
+        self,
+        link: CapabilityUrl,
+        *,
+        hint: ThumbHint,
+        validate: Callable[[bytes], None] | None = None,
+    ) -> FetchedBlob:
         """GET a thumbnail (DESIGN §5.2): THUMB class, no key, allow-listed hosts only, image
         type and signature checked, capped. Item failures count toward the THUMB failure
         breaker (review finding CR-2)."""
@@ -873,8 +885,11 @@ class DriveClient:
                 raise make_error(R.BAD_THUMBNAIL, status=resp.status_code)
             if ctype not in _THUMB_TYPES or self._codings(resp):
                 raise make_error(R.BAD_THUMBNAIL, status=resp.status_code)
+            deadline = time.monotonic() + 2 * self._settings.timeout_s
             for chunk in resp.iter_raw(CHUNK_BYTES):
                 self._check_cancel()
+                if time.monotonic() > deadline:
+                    raise _Retry(make_error(R.TIMEOUT))
                 buf.extend(chunk)
                 if len(buf) > cap:
                     raise make_error(R.BAD_THUMBNAIL, "the thumbnail is larger than allowed")
@@ -894,9 +909,24 @@ class DriveClient:
                 )
                 ctl.note_item(failed=True, error=trip)
             raise
-        ctl.note_item(failed=False)
         data = bytes(buf)
         buf.clear()
+        if validate is not None:
+            try:
+                validate(data)  # e.g. too small / orientation (raises BAD_THUMBNAIL)
+            except DriveError as exc:
+                if exc.reason is R.BAD_THUMBNAIL:
+                    ctl.note_item(
+                        failed=True,
+                        error=make_error(
+                            R.THUMBNAIL_UNAVAILABLE,
+                            "Google Drive thumbnails keep failing; the remaining images are "
+                            "deferred",
+                            scope=ErrorScope.RUN,
+                        ),
+                    )
+                raise
+        ctl.note_item(failed=False)
         reservation = self._budget.reserve(n, self._cancel)
         return FetchedBlob(data, reservation.release, thumb=hint)
 
@@ -1089,8 +1119,13 @@ class DriveClient:
         outcome: str,
         purpose: RequestPurpose | None = None,
     ) -> None:
-        """Ledger record + controller outcome for one sent request (every path)."""
+        """Ledger record + controller outcome for one request. Nothing is recorded when no
+        response was received because nothing was sent (request budget, a breaker check or a
+        refused ``/sorry/`` hop, which ``_hop`` already recorded)."""
         ctl = self._ctl[call.host]
+        if status == 0 and outcome in _NOT_SENT:
+            ctl.finish(admission, ok=outcome != "automated_traffic")
+            return
         healthy = outcome == "ok" or (
             200 <= status < 500 and status != 429 and outcome not in _UNHEALTHY
         )
@@ -1124,7 +1159,9 @@ class DriveClient:
         outcome = "ok"
         try:
             try:
-                resp = self._open(path, params, resource_keys, media, timeout, call)
+                resp = self._open(
+                    path, params, resource_keys, media, timeout, call, probe=admission.probe
+                )
                 status = resp.status_code
                 try:
                     if 200 <= resp.status_code < 300:
@@ -1183,7 +1220,7 @@ class DriveClient:
         outcome = "ok"
         try:
             try:
-                resp = self._open_thumb(url, call)
+                resp = self._open_thumb(url, call, probe=admission.probe)
                 status = resp.status_code
                 try:
                     if 200 <= resp.status_code < 300:
@@ -1236,6 +1273,7 @@ class DriveClient:
         """Validate one redirect hop. A ``/sorry/`` target is a hard block (ADR-042)."""
         location = resp.headers.get("location")
         base_url = resp.url
+        sorry = _is_sorry_location(location)
         self._ledger.record(
             call.host,
             RequestPurpose.HOP,
@@ -1243,16 +1281,25 @@ class DriveClient:
             n_bytes=0,
             latency_s=0.0,
             retry=call.attempt > 0,
-            outcome="hop",
+            outcome="automated_traffic" if sorry else "hop",
         )
         resp.close()
-        if _is_sorry_location(location):
+        if sorry:
             raise make_error(R.AUTOMATED_TRAFFIC, status=resp.status_code)
         if thumb:
+            if not location or not location.strip():
+                raise make_error(R.BAD_THUMBNAIL, "the thumbnail redirect has no Location")
             try:
-                target = base_url.join((location or "").strip())
+                target = base_url.join(location.strip())
+            except (httpx.InvalidURL, ValueError, TypeError):
+                raise make_error(R.BAD_THUMBNAIL, "the thumbnail redirect was refused") from None
+            try:
                 return _check_thumb_url(target)
-            except (_ThumbRefused, httpx.InvalidURL, ValueError, TypeError):
+            except _ThumbRefused:
+                host = target.host.lower().rstrip(".")
+                if host == "google.com" or host.endswith(".google.com"):
+                    # A Google page outside the thumbnail hosts (CR-3): treat as a block.
+                    raise make_error(R.AUTOMATED_TRAFFIC, status=resp.status_code) from None
                 raise make_error(R.BAD_THUMBNAIL, "the thumbnail redirect was refused") from None
         try:
             return next_hop_url(base_url, location)
@@ -1267,6 +1314,8 @@ class DriveClient:
         media: bool,
         timeout: httpx.Timeout | None,
         call: _Call,
+        *,
+        probe: bool = False,
     ) -> httpx.Response:
         """Send the API request and follow at most ``MAX_REDIRECTS`` validated hops."""
         resp = self._api_get(path, params, resource_keys, media, timeout)
@@ -1278,12 +1327,13 @@ class DriveClient:
                 raise make_error(R.BAD_RESPONSE, "Google Drive redirected too many times")
             url = self._hop(resp, call, thumb=False)
             self._breaker.check()
-            self._class_breakers[call.host].check()
+            if not probe:  # the wait-on-block probe runs while its breaker is still open
+                self._class_breakers[call.host].check()
             self._check_cancel()
             resp = self._redirect_get(url, media, timeout)
         return resp
 
-    def _open_thumb(self, url: httpx.URL, call: _Call) -> httpx.Response:
+    def _open_thumb(self, url: httpx.URL, call: _Call, *, probe: bool = False) -> httpx.Response:
         resp = self._thumb_get(url)
         hops = 0
         while resp.status_code in REDIRECT_STATUSES:
@@ -1293,7 +1343,8 @@ class DriveClient:
                 raise make_error(R.BAD_THUMBNAIL, "the thumbnail redirected too many times")
             nxt = self._hop(resp, call, thumb=True)
             self._breaker.check()
-            self._class_breakers[call.host].check()
+            if not probe:  # the wait-on-block probe runs while its breaker is still open
+                self._class_breakers[call.host].check()
             self._check_cancel()
             resp = self._thumb_get(nxt)
         return resp
@@ -1324,7 +1375,7 @@ class DriveClient:
             headers=headers,
             timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
         )
-        return self._send(request)
+        return self._send(request, legacy=not media)
 
     def _redirect_get(
         self, url: httpx.URL, media: bool, timeout: httpx.Timeout | None
@@ -1347,13 +1398,15 @@ class DriveClient:
             raise make_error(R.BAD_REQUEST, "refusing to send the API key to a thumbnail host")
         return self._send(request)
 
-    def _send(self, request: httpx.Request) -> httpx.Response:
-        """The single sender: request budget, the legacy all-class bucket, then httpx."""
+    def _send(self, request: httpx.Request, *, legacy: bool = False) -> httpx.Response:
+        """The single sender: request budget, the legacy ``rate_per_s`` bucket (API requests
+        only; media and thumbnails have their own class buckets), then httpx."""
         if request.method != "GET":
             raise make_error(R.BAD_REQUEST, "only GET requests are allowed")
         if not self._request_budget.try_take():
             raise make_error(R.REQUEST_BUDGET)
-        self._bucket.acquire(self._cancel)
+        if legacy:
+            self._bucket.acquire(self._cancel)
         return self._http.send(request, stream=True)
 
     # -- bodies ------------------------------------------------------------------------------

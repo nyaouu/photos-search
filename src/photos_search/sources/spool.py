@@ -24,6 +24,7 @@ import os
 import re
 import stat
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -55,20 +56,38 @@ class _Entry:
     version_key: str
     size: int
     mtime_ns: int
+    ino: int = 0
+    dev: int = 0
     kept: bool = False
 
 
-def _ensure_private_dir(path: Path) -> None:
-    """``path`` exists as a real directory owned by us with mode 0700 (created if missing)."""
+STALE_UNLOCKED_S: Final = 600.0
+"""A run directory without a held lock is removed only when older than this: a concurrent run
+may be between creating its directory and taking its lock."""
+
+
+def _ensure_private_dir(path: Path) -> int:
+    """``path`` exists as a real directory owned by us with mode 0700 (created if missing).
+    Returns a descriptor of it (opened ``O_DIRECTORY | O_NOFOLLOW``); owner and mode are
+    checked and fixed through that descriptor, so a later swap cannot redirect us."""
     with contextlib.suppress(FileExistsError):
         os.mkdir(path, 0o700)
-    st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise SpoolError(errno.ENOTDIR, f"refusing to use {path}: not a real directory")
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
-        raise SpoolError(errno.EPERM, f"refusing to use {path}: owned by another user")
-    if stat.S_IMODE(st.st_mode) != 0o700:
-        os.chmod(path, 0o700, follow_symlinks=False)
+    try:
+        fd = os.open(path, _DIR_FLAGS)
+    except OSError as exc:
+        raise SpoolError(errno.ENOTDIR, f"refusing to use {path}: not a real directory") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SpoolError(errno.ENOTDIR, f"refusing to use {path}: not a real directory")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise SpoolError(errno.EPERM, f"refusing to use {path}: owned by another user")
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _remove_run_dir(root: Path, name: str, *, lock_fd: int | None) -> int:
@@ -122,6 +141,9 @@ def sweep_stale(root: Path) -> int:
             continue
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             continue
+        young = time.time() - st.st_mtime < STALE_UNLOCKED_S
+        if young and _TMP_RE.fullmatch(name) is not None:
+            continue  # another run may be setting it up right now
         lock_fd: int | None = None
         try:
             dfd = os.open(path, _DIR_FLAGS)
@@ -130,6 +152,8 @@ def sweep_stale(root: Path) -> int:
             finally:
                 os.close(dfd)
         except FileNotFoundError:
+            if young:
+                continue
             lock_fd = None
         except OSError:
             continue
@@ -154,22 +178,25 @@ class Spool:
         self._budget = int(budget_bytes)
         cache_dir.mkdir(parents=True, exist_ok=True)
         self._root = cache_dir / SPOOL_DIRNAME
-        _ensure_private_dir(self._root)
-        sweep_stale(self._root)
-        self._run_id = uuid.uuid4().hex
-        tmp_name = f".{self._run_id}.tmp"
-        os.mkdir(self._root / tmp_name, 0o700)
-        tfd = os.open(self._root / tmp_name, _DIR_FLAGS)
+        rfd = _ensure_private_dir(self._root)
         try:
-            self._lock_fd = os.open(
-                LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=tfd
-            )
+            sweep_stale(self._root)
+            self._run_id = uuid.uuid4().hex
+            tmp_name = f".{self._run_id}.tmp"
+            os.mkdir(tmp_name, 0o700, dir_fd=rfd)
+            tfd = os.open(tmp_name, _DIR_FLAGS, dir_fd=rfd)
+            try:
+                self._lock_fd = os.open(
+                    LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=tfd
+                )
+            finally:
+                os.close(tfd)
+            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.rename(tmp_name, self._run_id, src_dir_fd=rfd, dst_dir_fd=rfd)
+            self._dfd = os.open(self._run_id, _DIR_FLAGS, dir_fd=rfd)
         finally:
-            os.close(tfd)
-        fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        os.rename(self._root / tmp_name, self._root / self._run_id)
+            os.close(rfd)
         self._dir = self._root / self._run_id
-        self._dfd = os.open(self._dir, _DIR_FLAGS)
         self._entries: dict[str, _Entry] = {}
         self._lock = threading.Lock()
         self._closed = False
@@ -242,7 +269,9 @@ class Spool:
             raise
         st = os.stat(file_id, dir_fd=self._dfd, follow_symlinks=False)
         with self._lock:
-            self._entries[file_id] = _Entry(version_key, st.st_size, st.st_mtime_ns)
+            self._entries[file_id] = _Entry(
+                version_key, st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev
+            )
         return st.st_size
 
     def read_bytes(self, file_id: str) -> bytes:
@@ -268,6 +297,7 @@ class Spool:
             not stat.S_ISREG(st.st_mode)
             or st.st_size != entry.size
             or st.st_mtime_ns != entry.mtime_ns
+            or (entry.ino and (st.st_ino, st.st_dev) != (entry.ino, entry.dev))
         ):
             raise SpoolError(errno.ESTALE, "the spooled file changed after it was verified")
 

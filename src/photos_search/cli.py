@@ -1315,7 +1315,12 @@ def _drive_match_report_export(
     )
     for i in range(len(local), len(matched)):
         rec = records[i]
-        if str(rec.path) in tv.deferred:
+        sid = str(rec.path)
+        # Deferred rows, and Tier 1 rows whose required Tier 2 failed for good (the original
+        # could not be downloaded), never reach reports or export with a Tier 1 decision.
+        if sid in tv.deferred or (
+            sid in tv.failures and tv.tiers.get(sid) is AnalysisTier.THUMBNAIL
+        ):
             matched[i] = deferred_result(rec)
     local_results = matched[: len(local)]
     results = [*matched, *_skip_results(views)]
@@ -1404,7 +1409,11 @@ def _print_drive_lines(
         if fresh_ids is None:
             detail = "from cache"
         else:
-            n_cached = sum(1 for sid in v.items if sid in fresh_ids)
+            n_cached = sum(
+                1
+                for sid in v.items
+                if sid in fresh_ids and sid not in tv.deferred and sid not in tv.failures
+            )
             detail = (
                 f"{n_cached} cached, {max(0, n - n_cached - n_failed - n_deferred)} analysed, "
                 f"{n_failed} failed, {n_deferred} deferred"

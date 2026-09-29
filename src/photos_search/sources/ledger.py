@@ -14,6 +14,7 @@ import contextlib
 import json
 import os
 import sqlite3
+import stat
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -231,9 +232,14 @@ class RequestLedger:
             for ev in self.events()
         ]
         path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             os.close(fd)
+        else:
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"refusing to write the request ledger: {path} is not a file")
         conn = sqlite3.connect(str(path), isolation_level=None)
         try:
             conn.execute("PRAGMA busy_timeout = 5000")
@@ -277,8 +283,8 @@ class RequestLedger:
                 raise
         finally:
             conn.close()
-        with contextlib.suppress(OSError):
-            os.chmod(path, 0o600)
+        with contextlib.suppress(OSError, NotImplementedError):
+            os.chmod(path, 0o600, follow_symlinks=False)
 
 
 def _connect_ro(path: Path) -> sqlite3.Connection | None:
@@ -325,12 +331,17 @@ def load_runs(path: Path, limit: int = 5) -> list[dict[str, Any]]:
 
 
 def load_deferred(path: Path) -> dict[str, str]:
-    """``{source_id: reason}`` deferred by the most recent run that recorded a summary."""
+    """``{source_id: reason}`` deferred by the most recent run that reached the tiered pass (a
+    run that failed earlier, e.g. while listing, does not erase the previous deferred set)."""
     conn = _connect_ro(path)
     if conn is None:
         return {}
     try:
-        row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+        # The newest run that got as far as the tiered pass (its summary counts images).
+        row = conn.execute(
+            "SELECT run_id FROM runs WHERE summary LIKE '%\"images\"%' "
+            "OR run_id IN (SELECT run_id FROM deferred) ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
         if row is None:
             return {}
         rows = conn.execute(

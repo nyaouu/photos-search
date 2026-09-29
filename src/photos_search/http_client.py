@@ -177,6 +177,7 @@ class HostController:
         max_pause_s: float,
         clock: Callable[[], float] = time.monotonic,
         on_event: Callable[[str, str, str], None] | None = None,
+        global_breaker: Any = None,
     ) -> None:
         if config.start < 1 or config.max_limit < config.start:
             raise ValueError("pacing start must be >= 1 and <= max_limit")
@@ -188,6 +189,7 @@ class HostController:
         self._max_pause = max_pause_s
         self._clock = clock
         self._on_event = on_event
+        self._global = global_breaker
         self._bucket = TokenBucket(config.rate_per_s, config.burst, clock=clock)
         self._cond = threading.Condition()
         self._limit = config.start
@@ -304,6 +306,12 @@ class HostController:
                     step = min(extra, POLL_S)
                     self._sleep_slice(step, cancel)
                     extra -= step
+            # A block may have opened while this caller waited for a slot or a token: nothing
+            # more may be sent to the class after its first hard block (review CR impl-1).
+            if not probe:
+                self._breaker.check()
+            if self._global is not None:
+                self._global.check()
         except BaseException:
             self._release()
             raise
@@ -320,6 +328,8 @@ class HostController:
         admission._done = True
         self._release()
         if admission.probe:
+            if ok:
+                self._breaker.reset()  # before leaving "probing", so no waiter sees open+closed
             with self._cond:
                 if ok:
                     self._block_state = "closed"
@@ -332,8 +342,6 @@ class HostController:
                     )
                 else:
                     self._block_state = "failed"
-            if ok:
-                self._breaker.reset()
             if self._on_event:
                 self._on_event(self.name, "probe_ok" if ok else "probe_failed", "")
 

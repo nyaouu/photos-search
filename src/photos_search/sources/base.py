@@ -545,7 +545,7 @@ def redact(text: str, secrets: Iterable[SecretStr | str] = ()) -> str:
     return _KEY_HEADER_RE.sub(lambda m: m.group(1) + REDACTED, text)
 
 
-_THUMB_URL_RE = re.compile(r"https?://[A-Za-z0-9.-]*googleusercontent\.com/[^\s\"'<>]*")
+_THUMB_URL_RE = re.compile(r"https?://[A-Za-z0-9.-]*googleusercontent\.com(?:[/?#][^\s\"'<>]*)?")
 
 
 def redact_urls(text: str) -> str:
@@ -1662,7 +1662,13 @@ class DriveClientProtocol(Protocol):
         request of class ``host`` is refused when either is open."""
         ...
 
-    def fetch_thumbnail(self, link: CapabilityUrl, *, hint: ThumbHint) -> FetchedBlob:
+    def fetch_thumbnail(
+        self,
+        link: CapabilityUrl,
+        *,
+        hint: ThumbHint,
+        validate: Callable[[bytes], None] | None = None,
+    ) -> FetchedBlob:
         """GET a ``thumbnailLink`` at ``hint.requested_px`` through the THUMB controller: no API
         key, no cookies, host ``THUMB_HOST_RE`` only (also every hop), image signature checked,
         capped at ``max_thumb_bytes``. Returns a blob carrying ``hint`` (DESIGN §5.2)."""

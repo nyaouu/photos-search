@@ -83,3 +83,40 @@ Branch `feat/drive-tiered`, created from `feat/drive-source` at `6836c34`. Spec:
   1249 / 3), coverage 87%. Doctor exit 0 (run from a scratch directory without `.env`: no
   network). **Local run byte-identical** to the Phase 0 baseline (both reports and all 4
   exports).
+
+### Phase 3 REVIEW → FIX (round 1)
+
+- security-reviewer: **SHIP WITH FIXES** (1 major, 7 minor). code-reviewer: **SHIP WITH FIXES**
+  (2 major, 8 minor). Fixed:
+  - Probe: the wait-on-block probe is no longer blocked by its own class breaker at a redirect
+    hop.
+  - Admission: `admit` re-checks the breakers after the slot and token wait, so nothing is sent
+    after a hard block, even by queued callers. The probe resets its breaker before leaving the
+    probing state.
+  - Thumbnails: no T8 refresh after the THUMB breaker opened. The too-small and orientation
+    checks run inside the client call, so they count toward the failure breaker. Thumbnail
+    bodies have a read deadline. A hop to a non-thumbnail Google host is a block.
+  - Rate buckets: the legacy `rate_per_s` bucket applies to API requests only.
+  - Ledger: requests that were never sent are not recorded. A `/sorry/` hop is recorded once. The
+    ledger refuses a symlinked path. `load_deferred` skips runs that never reached the tiers.
+  - Spool: the stale sweep spares young lockless or `.tmp` dirs. Identity checks include
+    ino/dev. The root dir is fd-based with `fchmod`. `room_for` is honoured, and failed items'
+    spool files are discarded.
+  - Redaction: `redact_urls` also catches `googleusercontent.com?...`.
+- Not fixed (minor, documented): with `list_batch_folders > 1`, `n_folders`/`n_entries` counts
+  can include a batch folder skipped by `max_files`. The feature is off by default.
+
+## Phase 4: Harden (done)
+
+- test-engineer: `FakeDrive` now serves Google-shaped thumbnails with 11 failure behaviors,
+  OR'ed-parents answers, canary links and per-kind request counts. It added 9 new test files
+  covering pacing and budgets, the ledger, the spool, tiers, thumbnails, class breakers, OR'ed
+  parents, `run_tiers` with exact request counts, and 17 CLI end-to-end runs. The tests found 2
+  bugs, both fixed:
+  - With `thumb_orientation="metadata"`, raw thumbnails of rotated originals were refused.
+  - A thumbnail redirect without a `Location` header was re-requested instead of refused.
+- The agents stalled several times while the Mac slept. Long commands now run under
+  `caffeinate -i`.
+- **Gates:** ruff ✔, pyright 0 ✔, **1613 passed / 3 skipped**, coverage **94%**. New modules:
+  http_client 100, tiers 100, ledger 97, drive_client 97, drive 96, spool 94, tiered 94. The
+  local run is byte-identical to the baseline.
