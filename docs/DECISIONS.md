@@ -1080,3 +1080,13 @@ upright thumbnails (their largest angle was 33°). Sideways faces that the thumb
 misses completely are not caught. If Phase 7 shows that Google serves thumbnails without EXIF
 applied, the default changes to `thumb_orientation = "metadata"` (when `rotation` reflects EXIF)
 or to `escalate_no_face = true`.
+
+### ADR-045 amendment (Phase 6, 2026-09-29): pacing defaults confirmed
+
+Simulated-Google benchmark (`benchmarks/TIERED_RESULTS.md`): with the defaults, 0 blocks and 0
+429s on 300 images, 34 `alt=media` requests. Full mode was blocked in every run, with either pacing.
+- Media at 2/s (22% faster) is not adopted, because of the real block pace.
+- Thumbnails at 16/s were blocked.
+- Changes to jitter and the AIMD step are under 1%.
+
+The defaults are unchanged.

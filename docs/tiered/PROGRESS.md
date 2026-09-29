@@ -142,3 +142,17 @@ Branch `feat/drive-tiered`, created from `feat/drive-source` at `6836c34`. Spec:
 - Details in `docs/tiered/PARITY.md`.
 - **Gates:** ruff ✔, pyright 0 ✔, **1622 passed / 3 skipped**, coverage 94%, local run
   byte-identical. The tier-mechanics tests pin the earlier rule values (`LEGACY_RULES`).
+
+## Phase 6: Optimize (done)
+
+- Orchestrator: `benchmarks/tiered_bench.py` (simulated Google: latency, bandwidth, per-host 429s,
+  media and thumbnail hard blocks modelled on the live run, expiring links). There are 10
+  experiments × 3 runs, and `benchmarks/TIERED_RESULTS.md` has the table.
+- The old full-download behaviour was blocked in 3/3 runs (238 of 300 deferred). The defaults ran
+  3/3 without a block, with 34 `alt=media` requests, 97 MB, 74 s and 0 deferred.
+- A THUMB block defers the rest and never shifts load to media (verified).
+- No pacing change was kept: media at 2/s is faster but is rejected as a block risk; thumbnails at
+  16/s were blocked; jitter and AIMD are under 1% (stop rule). Thumbnails at 1600 px are worse
+  than 1200 px.
+- Docs: README "Google Drive" paragraph + `drive stats` row; `docs/tiered/USAGE.md` (docs-writer
+  role, written by the orchestrator).
